@@ -1,44 +1,65 @@
-Socks5 [![Build Status](https://travis-ci.org/haxii/socks5.png)](https://travis-ci.org/haxii/socks5)
-=========
+# socks5
 
-Provides the `socks5` package that implements a [SOCKS5 server](http://en.wikipedia.org/wiki/SOCKS).
-SOCKS (Secure Sockets) is used to route traffic between a client and server through
-an intermediate proxy layer. This can be used to bypass firewalls or NATs.
+Provides the `socks5` package implementing a zero-dependency Go [SOCKS5 server](https://datatracker.ietf.org/doc/html/rfc1928) (RFC 1928) with username/password authentication (RFC 1929) and authenticated UDP ASSOCIATE support.
 
-Feature
-=======
+## Features
 
-The package has the following features:
-* "No Auth" mode
-* User/Password authentication
-* Support for the CONNECT command
-* Support for the ASSOCIATE command
-* Rules to do granular filtering of commands
-* Custom DNS resolution
-* Unit tests
+* Zero third-party dependencies (Go standard library only)
+* "No Auth" mode and RFC 1929 Username/Password authentication (constant-time credential verification, server-enforced method preference order)
+* `CONNECT` command support with configurable handshake and dial timeouts
+* Authenticated `UDP ASSOCIATE` command support bound to the TCP control connection lifetime, with source IP/port enforcement, per-target rule evaluation, and unsolicited packet filtering
+* Granular `RuleSet` filtering including built-in `DenyPrivateIPs` SSRF protection
+* Custom `NameResolver` and `AddressRewriter` hooks
 
-TODO
-====
+## TODO
 
-The package still needs the following:
-* Support for the BIND command
+* Support for the `BIND` command
 
-Example
-=======
+## Installation
 
-Below is a simple example of usage
+```sh
+go get github.com/Minc3/socks5
+```
+
+## Example
 
 ```go
-// Create a SOCKS5 server
-conf := &socks5.Config{}
-server, err := socks5.New(conf)
-if err != nil {
-  panic(err)
-}
+package main
 
-// Create SOCKS5 proxy on localhost port 8000
-if err := server.ListenAndServe("tcp", "127.0.0.1:8000"); err != nil {
-  panic(err)
+import (
+	"log"
+
+	"github.com/Minc3/socks5"
+)
+
+func main() {
+	creds := socks5.StaticCredentials{
+		"user": "password",
+	}
+
+	conf := &socks5.Config{
+		Credentials: creds,
+		// Block loopback, RFC 1918 private, link-local (cloud metadata), and special-use IPs.
+		Rules: socks5.DenyPrivateIPs(socks5.PermitAll()),
+	}
+
+	server, err := socks5.New(conf)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Listen on localhost port 8000
+	if err := server.ListenAndServe("tcp", "127.0.0.1:8000"); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
+
+## Security Notes
+
+* **Authentication:** By default (`AuthMethods` and `Credentials` unset), the server allows unauthenticated access. Always configure `Credentials` or custom `AuthMethods` when exposing the proxy beyond loopback.
+* **SSRF Protection:** Wrap your `RuleSet` with `socks5.DenyPrivateIPs(...)` when proxying untrusted clients to block access to loopback, private networks, CGNAT, NAT64, and link-local cloud metadata endpoints (e.g. `169.254.169.254`).
+* **UDP ASSOCIATE:** Leaving `BindPort` as `0` (the default) allocates an ephemeral UDP socket per authenticated session and closes it automatically when the TCP control connection closes. If `BindPort` is set to a fixed port, only datagrams from clients with an active authenticated `UDP ASSOCIATE` TCP session are relayed; all other datagrams are dropped.
+* **Timeouts:** `HandshakeTimeout` (default 10s), `DialTimeout` (default 30s), and `UDPTimeout` (default 60s) protect against stalled handshakes and resource exhaustion.
+
 

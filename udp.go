@@ -1,53 +1,58 @@
 package socks5
 
 import (
+	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
+	"strconv"
 	"sync"
+	"time"
 )
 
-const maxUDPPacketSize = 2 * 1024
+const (
+	// maxUDPPacketSize accommodates the maximum possible IPv4/IPv6 UDP payload.
+	maxUDPPacketSize = 65535
+	// maxUDPHeaderSize is the maximum SOCKS5 UDP header size:
+	// RSV(2) + FRAG(1) + ATYP(1) + IPv6(16) + PORT(2) = 22 bytes.
+	maxUDPHeaderSize = 22
+	// maxUDPTargetsPerSession bounds the per-association allowed-target table
+	// to prevent memory exhaustion.
+	maxUDPTargetsPerSession = 1024
+	// sharedUDPSessionQueueSize bounds queued packets per session on a shared BindPort.
+	sharedUDPSessionQueueSize = 64
+)
 
-var udpClientSrcAddr = &net.UDPAddr{IP: net.IPv4zero, Port: 0}
+// ErrUDPFragmentNoSupported is returned when a SOCKS5 UDP datagram has a non-zero FRAG field.
+var ErrUDPFragmentNoSupported = errors.New("UDP fragmentation is not supported")
 
 var udpPacketBufferPool = sync.Pool{
-	New: func() interface{} {
-		return make([]byte, maxUDPPacketSize, maxUDPPacketSize)
+	New: func() any {
+		buf := make([]byte, maxUDPPacketSize+maxUDPHeaderSize)
+		return &buf
 	},
 }
 
-func getUDPPacketBuffer() []byte {
-	return udpPacketBufferPool.Get().([]byte)
+func getUDPPacketBuffer() *[]byte {
+	return udpPacketBufferPool.Get().(*[]byte)
 }
 
-func putUDPPacketBuffer(p []byte) {
-	p = p[:cap(p)]
+func putUDPPacketBuffer(p *[]byte) {
+	if p == nil {
+		return
+	}
+	if cap(*p) < maxUDPPacketSize+maxUDPHeaderSize {
+		return
+	}
+	*p = (*p)[:maxUDPPacketSize+maxUDPHeaderSize]
 	udpPacketBufferPool.Put(p)
 }
 
-//FIXME: insecure implementation of UDP server, anyone could send package here without authentication
-
-func (s *Server) handleUDP(udpConn *net.UDPConn) {
-	for {
-		buffer := getUDPPacketBuffer()
-		n, src, err := udpConn.ReadFromUDP(buffer)
-		if err != nil {
-			s.config.Logger.Printf("udp socks: Failed to accept udp traffic: %v", err)
-		}
-		buffer = buffer[:n]
-		go func() {
-			defer putUDPPacketBuffer(buffer)
-			s.serveUDPConn(buffer, func(data []byte) error {
-				_, err := udpConn.WriteToUDP(data, src)
-				return err
-			})
-		}()
-	}
-}
-
 /*********************************************************
-    UDP PACKAGE to proxy
+    SOCKS5 UDP Request / Response Header (RFC 1928 §7):
     +----+------+------+----------+----------+----------+
     |RSV | FRAG | ATYP | DST.ADDR | DST.PORT |   DATA   |
     +----+------+------+----------+----------+----------+
@@ -55,112 +60,791 @@ func (s *Server) handleUDP(udpConn *net.UDPConn) {
     +----+------+------+----------+----------+----------+
 **********************************************************/
 
-// ErrUDPFragmentNoSupported UDP fragments not supported error
-var ErrUDPFragmentNoSupported = errors.New("")
-
-func (s *Server) serveUDPConn(udpPacket []byte, reply func([]byte) error) error {
-	// RSV  Reserved X'0000'
-	// FRAG Current fragment number, donnot support fragment here
-	header := []byte{0, 0, 0}
-	if len(udpPacket) <= 3 {
-		err := fmt.Errorf("short UDP package header, %d bytes only", len(udpPacket))
-		s.config.Logger.Printf("udp socks: Failed to get UDP package header: %v", err)
-		return err
+func parseUDPPacket(packet []byte) (*AddrSpec, []byte, error) {
+	if len(packet) < 4 {
+		return nil, nil, fmt.Errorf("short UDP packet header: %d bytes", len(packet))
 	}
-	if header[0] != 0x00 || header[1] != 0x00 {
-		err := fmt.Errorf("unsupported socks UDP package header, %+v", header[:2])
-		s.config.Logger.Printf("udp socks: Failed to parse UDP package header: %v", err)
-		return err
+	if packet[0] != 0x00 || packet[1] != 0x00 {
+		return nil, nil, fmt.Errorf("invalid SOCKS5 UDP reserved bytes: %x%x", packet[0], packet[1])
 	}
-	if header[2] != 0x00 {
-		s.config.Logger.Printf("udp socks: %+v", ErrUDPFragmentNoSupported)
-		return ErrUDPFragmentNoSupported
+	if packet[2] != 0x00 {
+		return nil, nil, ErrUDPFragmentNoSupported
 	}
 
-	// Read in the destination address
-	targetAddrRaw := udpPacket[3:]
-	targetAddrSpec := &AddrSpec{}
-	targetAddrRawSize := 0
-	errShortAddrRaw := func() error {
-		err := fmt.Errorf("short UDP package Addr. header, %d bytes only", len(targetAddrRaw))
-		s.config.Logger.Printf("udp socks: Failed to get UDP package header: %v", err)
-		return err
-	}
-	if len(targetAddrRaw) < 1+4+2 /* ATYP + DST.ADDR.IPV4 + DST.PORT */ {
-		return errShortAddrRaw()
-	}
-	targetAddrRawSize = 1
-	switch targetAddrRaw[0] {
+	dest := &AddrSpec{}
+	pos := 4
+
+	switch packet[3] {
 	case AddressIPv4:
-		targetAddrSpec.IP = net.IP(targetAddrRaw[targetAddrRawSize : targetAddrRawSize+4])
-		targetAddrRawSize += 4
+		if len(packet) < pos+4+2 {
+			return nil, nil, fmt.Errorf("short UDP IPv4 header: %d bytes", len(packet))
+		}
+		dest.IP = append(net.IP(nil), packet[pos:pos+4]...)
+		pos += 4
+
 	case AddressIPv6:
-		if len(targetAddrRaw) < 1+16+2 {
-			return errShortAddrRaw()
+		if len(packet) < pos+16+2 {
+			return nil, nil, fmt.Errorf("short UDP IPv6 header: %d bytes", len(packet))
 		}
-		targetAddrSpec.IP = net.IP(targetAddrRaw[1 : 1+16])
-		targetAddrRawSize += 16
+		dest.IP = append(net.IP(nil), packet[pos:pos+16]...)
+		pos += 16
+
 	case AddressDomainName:
-		addrLen := int(targetAddrRaw[1])
-		if len(targetAddrRaw) < 1+1+addrLen+2 {
-			return errShortAddrRaw()
+		if len(packet) < pos+1 {
+			return nil, nil, fmt.Errorf("short UDP domain header: %d bytes", len(packet))
 		}
-		targetAddrSpec.FQDN = string(targetAddrRaw[1+1 : 1+1+addrLen])
-		targetAddrRawSize += (1 + addrLen)
+		addrLen := int(packet[pos])
+		pos++
+		if addrLen == 0 {
+			return nil, nil, errors.New("empty UDP domain name")
+		}
+		if len(packet) < pos+addrLen+2 {
+			return nil, nil, fmt.Errorf("short UDP domain address: %d bytes", len(packet))
+		}
+		dest.FQDN = string(packet[pos : pos+addrLen])
+		pos += addrLen
+
 	default:
-		s.config.Logger.Printf("udp socks: Failed to get UDP package header: %v", errUnrecognizedAddrType)
-		return errUnrecognizedAddrType
+		return nil, nil, errUnrecognizedAddrType
 	}
-	targetAddrSpec.Port = (int(targetAddrRaw[targetAddrRawSize]) << 8) | int(targetAddrRaw[targetAddrRawSize+1])
-	targetAddrRawSize += 2
-	targetAddrRaw = targetAddrRaw[:targetAddrRawSize]
 
-	// resolve addr.
-	if targetAddrSpec.FQDN != "" {
-		_, addr, err := s.config.Resolver.Resolve(nil, targetAddrSpec.FQDN)
+	dest.Port = int(binary.BigEndian.Uint16(packet[pos : pos+2]))
+	pos += 2
+	if dest.Port == 0 {
+		return nil, nil, errors.New("invalid UDP destination port: 0")
+	}
+
+	return dest, packet[pos:], nil
+}
+
+// buildUDPHeader writes the SOCKS5 UDP response header right-aligned into dst[:maxUDPHeaderSize]
+// so payload bytes placed at dst[maxUDPHeaderSize:] require no extra copy.
+// It returns the starting offset within dst.
+func buildUDPHeader(dst []byte, remote netip.AddrPort) (int, error) {
+	if len(dst) < maxUDPHeaderSize {
+		return 0, errors.New("UDP header buffer too small")
+	}
+	addr := remote.Addr().Unmap()
+	port := remote.Port()
+
+	if addr.Is4() {
+		const headerLen = 10
+		start := maxUDPHeaderSize - headerLen
+		dst[start] = 0x00
+		dst[start+1] = 0x00
+		dst[start+2] = 0x00
+		dst[start+3] = AddressIPv4
+		ip4 := addr.As4()
+		copy(dst[start+4:start+8], ip4[:])
+		binary.BigEndian.PutUint16(dst[start+8:start+10], port)
+		return start, nil
+	}
+	if addr.Is6() {
+		dst[0] = 0x00
+		dst[1] = 0x00
+		dst[2] = 0x00
+		dst[3] = AddressIPv6
+		ip16 := addr.As16()
+		copy(dst[4:20], ip16[:])
+		binary.BigEndian.PutUint16(dst[20:22], port)
+		return 0, nil
+	}
+	return 0, fmt.Errorf("invalid remote UDP address: %v", remote)
+}
+
+func cloneUDPAddr(a *net.UDPAddr) *net.UDPAddr {
+	if a == nil {
+		return nil
+	}
+	return &net.UDPAddr{
+		IP:   append(net.IP(nil), a.IP...),
+		Port: a.Port,
+		Zone: a.Zone,
+	}
+}
+
+func addrIPFromNetAddr(a net.Addr) net.IP {
+	if a == nil {
+		return nil
+	}
+	switch v := a.(type) {
+	case *net.TCPAddr:
+		return v.IP
+	case *net.UDPAddr:
+		return v.IP
+	default:
+		host, _, err := net.SplitHostPort(a.String())
 		if err != nil {
-			err := fmt.Errorf("failed to resolve destination '%v': %v", targetAddrSpec.FQDN, err)
-			s.config.Logger.Printf("udp socks: %+v", err)
-			return err
+			return nil
 		}
-		targetAddrSpec.IP = addr
+		return net.ParseIP(host)
+	}
+}
+
+func netipFromNetIP(ip net.IP) (netip.Addr, bool) {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+// udpSession manages a single authenticated SOCKS5 UDP ASSOCIATE session.
+// It strictly restricts UDP traffic to the authenticated TCP client's IP (and port),
+// enforces RuleSet/Rewriter on every target, and drops unsolicited inbound datagrams.
+type udpSession struct {
+	server     *Server
+	ctx        context.Context
+	cancel     context.CancelFunc
+	authCtx    *AuthContext
+	remoteAddr *AddrSpec
+	clientIP   netip.Addr
+	replyFn    func(data []byte, dst *net.UDPAddr) error
+
+	mu         sync.Mutex
+	clientPort uint16
+	clientAddr *net.UDPAddr
+	outbound4  *net.UDPConn
+	outbound6  *net.UDPConn
+	targets    map[netip.AddrPort]time.Time
+	closed     bool
+
+	inCh chan sharedUDPPacket
+	done chan struct{}
+	wg   sync.WaitGroup
+}
+
+func newUDPSession(
+	s *Server,
+	parentCtx context.Context,
+	req *Request,
+	clientIP netip.Addr,
+	expectedClientPort uint16,
+	replyFn func(data []byte, dst *net.UDPAddr) error,
+) *udpSession {
+	ctx, cancel := context.WithCancel(parentCtx)
+	return &udpSession{
+		server:     s,
+		ctx:        ctx,
+		cancel:     cancel,
+		authCtx:    req.AuthContext,
+		remoteAddr: req.RemoteAddr,
+		clientIP:   clientIP,
+		clientPort: expectedClientPort,
+		replyFn:    replyFn,
+		targets:    make(map[netip.AddrPort]time.Time),
+		done:       make(chan struct{}),
+	}
+}
+
+func (u *udpSession) isClosed() bool {
+	u.mu.Lock()
+	closed := u.closed
+	u.mu.Unlock()
+	return closed
+}
+
+func (u *udpSession) Close() {
+	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		return
+	}
+	u.closed = true
+	out4 := u.outbound4
+	out6 := u.outbound6
+	u.mu.Unlock()
+
+	close(u.done)
+	u.cancel()
+
+	if out4 != nil {
+		_ = out4.Close()
+	}
+	if out6 != nil {
+		_ = out6.Close()
+	}
+	u.wg.Wait()
+}
+
+func (u *udpSession) matchAndBindClient(src *net.UDPAddr) bool {
+	if src == nil {
+		return false
+	}
+	srcIP, ok := netipFromNetIP(src.IP)
+	if !ok || srcIP != u.clientIP {
+		return false
+	}
+	if src.Port <= 0 || src.Port > 65535 {
+		return false
+	}
+	port := uint16(src.Port)
+
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		return false
+	}
+	if u.clientPort == 0 {
+		u.clientPort = port
+		u.clientAddr = cloneUDPAddr(src)
+		return true
+	}
+	if u.clientPort != port {
+		return false
+	}
+	if u.clientAddr == nil {
+		u.clientAddr = cloneUDPAddr(src)
+	}
+	return true
+}
+
+func (u *udpSession) handleClientPacket(packet []byte, src *net.UDPAddr) {
+	if !u.matchAndBindClient(src) {
+		return
 	}
 
-	// make a writer and write to dst
-	targetUDPAddr, err := net.ResolveUDPAddr("udp", targetAddrSpec.Address())
+	target, payload, err := parseUDPPacket(packet)
 	if err != nil {
-		err := fmt.Errorf("failed to resolve destination UDP Addr '%v': %v", targetAddrSpec.Address(), err)
-		return err
+		u.server.logf("udp socks: Failed to parse UDP packet header: %v", err)
+		return
 	}
-	target, err := net.DialUDP("udp", udpClientSrcAddr, targetUDPAddr)
-	if err != nil {
-		err = fmt.Errorf("connect to %v failed: %v", targetUDPAddr, err)
-		s.config.Logger.Printf("udp socks: %+v", err)
-		return err
-	}
-	defer target.Close()
 
-	// write data to target and read the response back
-	if _, err := target.Write(udpPacket[len(header)+len(targetAddrRaw):]); err != nil {
-		s.config.Logger.Printf("udp socks: fail to write udp data to dest %s: %+v",
-			targetUDPAddr.String(), err)
-		return err
+	ctx := u.ctx
+	if target.FQDN != "" {
+		resolveCtx, cancel := u.server.withDialTimeout(ctx)
+		defer cancel()
+		_ctx, ip, resolveErr := u.server.config.Resolver.Resolve(resolveCtx, target.FQDN)
+		if resolveErr != nil {
+			u.server.logf("udp socks: Failed to resolve destination %q: %v", target.FQDN, resolveErr)
+			return
+		}
+		if _ctx != nil {
+			ctx = _ctx
+		}
+		target.IP = ip
 	}
-	respBuffer := getUDPPacketBuffer()
-	defer putUDPPacketBuffer(respBuffer)
-	copy(respBuffer[0:len(header)], header)
-	copy(respBuffer[len(header):len(header)+len(targetAddrRaw)], targetAddrRaw)
-	n, err := target.Read(respBuffer[len(header)+len(targetAddrRaw):])
-	if err != nil {
-		s.config.Logger.Printf("udp socks: fail to read udp resp from dest %s: %+v",
-			targetUDPAddr.String(), err)
-		return err
-	}
-	respBuffer = respBuffer[:len(header)+len(targetAddrRaw)+n]
 
-	if reply(respBuffer); err != nil {
-		s.config.Logger.Printf("udp socks: fail to send udp resp back: %+v", err)
-		return err
+	udpReq := &Request{
+		Version:      socks5Version,
+		Command:      CommandAssociate,
+		AuthContext:  u.authCtx,
+		RemoteAddr:   u.remoteAddr,
+		DestAddr:     target,
+		realDestAddr: target,
+	}
+	if u.server.config.Rewriter != nil {
+		_ctx, rewritten := u.server.config.Rewriter.Rewrite(ctx, udpReq)
+		if _ctx != nil {
+			ctx = _ctx
+		}
+		if rewritten != nil {
+			udpReq.realDestAddr = rewritten
+		}
+	}
+
+	if u.server.config.Rules != nil {
+		_, allowed := u.server.config.Rules.Allow(ctx, udpReq)
+		if !allowed {
+			u.server.logf("udp socks: UDP packet to %v blocked by rules", udpReq.RealDestAddr())
+			return
+		}
+	}
+
+	realDest := udpReq.RealDestAddr()
+	if realDest == nil || realDest.Port <= 0 || realDest.Port > 65535 {
+		return
+	}
+
+	destIP := realDest.IP
+	if len(destIP) == 0 && realDest.FQDN != "" {
+		resolveCtx, cancel := u.server.withDialTimeout(ctx)
+		_, ip, resolveErr := DNSResolver{}.Resolve(resolveCtx, realDest.FQDN)
+		cancel()
+		if resolveErr != nil {
+			u.server.logf("udp socks: Failed to resolve rewritten destination %q: %v", realDest.FQDN, resolveErr)
+			return
+		}
+		destIP = ip
+	}
+
+	targetAddr, ok := netipFromNetIP(destIP)
+	if !ok || targetAddr.IsUnspecified() {
+		return
+	}
+	targetAddrPort := netip.AddrPortFrom(targetAddr, uint16(realDest.Port))
+
+	outbound, err := u.getOrCreateOutbound(targetAddrPort)
+	if err != nil {
+		u.server.logf("udp socks: Failed to prepare outbound UDP socket: %v", err)
+		return
+	}
+	if outbound == nil {
+		return
+	}
+
+	if _, err := outbound.WriteToUDPAddrPort(payload, targetAddrPort); err != nil && !u.isClosed() {
+		u.server.logf("udp socks: Failed to write UDP data to %s: %v", targetAddrPort, err)
+	}
+}
+
+func (u *udpSession) getOrCreateOutbound(target netip.AddrPort) (*net.UDPConn, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	if u.closed {
+		return nil, nil
+	}
+
+	now := time.Now()
+	if _, exists := u.targets[target]; !exists && len(u.targets) >= maxUDPTargetsPerSession {
+		u.evictTargetsLocked(now)
+	}
+	u.targets[target] = now
+
+	if target.Addr().Is4() {
+		if u.outbound4 == nil {
+			c, err := net.ListenUDP("udp4", nil)
+			if err != nil {
+				return nil, err
+			}
+			u.outbound4 = c
+			u.wg.Add(1)
+			go u.readOutbound(c)
+		}
+		return u.outbound4, nil
+	}
+
+	if u.outbound6 == nil {
+		c, err := net.ListenUDP("udp6", nil)
+		if err != nil {
+			return nil, err
+		}
+		u.outbound6 = c
+		u.wg.Add(1)
+		go u.readOutbound(c)
+	}
+	return u.outbound6, nil
+}
+
+func (u *udpSession) evictTargetsLocked(now time.Time) {
+	timeout := u.server.udpTimeout()
+	if timeout > 0 {
+		for k, ts := range u.targets {
+			if now.Sub(ts) > timeout {
+				delete(u.targets, k)
+			}
+		}
+	}
+	if len(u.targets) < maxUDPTargetsPerSession {
+		return
+	}
+	// Evict the oldest target entry to enforce the hard cap.
+	var oldestKey netip.AddrPort
+	var oldestTime time.Time
+	first := true
+	for k, ts := range u.targets {
+		if first || ts.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = ts
+			first = false
+		}
+	}
+	if !first {
+		delete(u.targets, oldestKey)
+	}
+}
+
+func (u *udpSession) readOutbound(outbound *net.UDPConn) {
+	defer u.wg.Done()
+
+	bufPtr := getUDPPacketBuffer()
+	defer putUDPPacketBuffer(bufPtr)
+	buf := *bufPtr
+
+	for {
+		n, remote, err := outbound.ReadFromUDPAddrPort(buf[maxUDPHeaderSize:])
+		if err != nil {
+			if u.isClosed() || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			u.server.logf("udp socks: Failed to read UDP response: %v", err)
+			continue
+		}
+
+		remote = netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+
+		u.mu.Lock()
+		if u.closed || u.clientAddr == nil {
+			u.mu.Unlock()
+			return
+		}
+		lastSeen, known := u.targets[remote]
+		timeout := u.server.udpTimeout()
+		if !known || (timeout > 0 && time.Since(lastSeen) > timeout) {
+			if known {
+				delete(u.targets, remote)
+			}
+			u.mu.Unlock()
+			continue
+		}
+		u.targets[remote] = time.Now()
+		clientAddr := u.clientAddr
+		u.mu.Unlock()
+
+		start, err := buildUDPHeader(buf[:maxUDPHeaderSize], remote)
+		if err != nil {
+			u.server.logf("udp socks: Failed to build UDP response header: %v", err)
+			continue
+		}
+
+		if err := u.replyFn(buf[start:maxUDPHeaderSize+n], clientAddr); err != nil && !u.isClosed() {
+			u.server.logf("udp socks: Failed to send UDP response back to client: %v", err)
+		}
+	}
+}
+
+type sharedUDPPacket struct {
+	buf *[]byte
+	n   int
+	src *net.UDPAddr
+}
+
+// sharedUDPRelay multiplexes authenticated UDP ASSOCIATE sessions onto a single
+// configured BindPort while dropping all unauthenticated packets.
+type sharedUDPRelay struct {
+	server *Server
+	conn   *net.UDPConn
+	port   int
+
+	mu       sync.RWMutex
+	sessions map[netip.Addr][]*udpSession
+	wg       sync.WaitGroup
+}
+
+func (s *Server) startSharedUDP(listenIP net.IP, port int) (*sharedUDPRelay, error) {
+	c, err := net.ListenUDP("udp", &net.UDPAddr{
+		IP:   listenIP,
+		Port: port,
+	})
+	if err != nil {
+		return nil, err
+	}
+	actualPort := c.LocalAddr().(*net.UDPAddr).Port
+
+	relay := &sharedUDPRelay{
+		server:   s,
+		conn:     c,
+		port:     actualPort,
+		sessions: make(map[netip.Addr][]*udpSession),
+	}
+
+	s.sharedUDPMu.Lock()
+	s.sharedUDP = relay
+	s.sharedUDPMu.Unlock()
+
+	relay.wg.Add(1)
+	go relay.serve()
+
+	return relay, nil
+}
+
+func (s *Server) getSharedUDP() *sharedUDPRelay {
+	s.sharedUDPMu.Lock()
+	relay := s.sharedUDP
+	s.sharedUDPMu.Unlock()
+	return relay
+}
+
+func (s *Server) stopSharedUDP(relay *sharedUDPRelay) {
+	if relay == nil {
+		return
+	}
+	s.sharedUDPMu.Lock()
+	if s.sharedUDP == relay {
+		s.sharedUDP = nil
+	}
+	s.sharedUDPMu.Unlock()
+
+	_ = relay.conn.Close()
+	relay.wg.Wait()
+}
+
+func (r *sharedUDPRelay) register(session *udpSession) {
+	session.inCh = make(chan sharedUDPPacket, sharedUDPSessionQueueSize)
+	session.wg.Add(1)
+	go func() {
+		defer session.wg.Done()
+		for {
+			select {
+			case <-session.done:
+				for {
+					select {
+					case pkt := <-session.inCh:
+						putUDPPacketBuffer(pkt.buf)
+					default:
+						return
+					}
+				}
+			case pkt := <-session.inCh:
+				session.handleClientPacket((*pkt.buf)[:pkt.n], pkt.src)
+				putUDPPacketBuffer(pkt.buf)
+			}
+		}
+	}()
+
+	r.mu.Lock()
+	r.sessions[session.clientIP] = append(r.sessions[session.clientIP], session)
+	r.mu.Unlock()
+}
+
+func (r *sharedUDPRelay) unregister(session *udpSession) {
+	r.mu.Lock()
+	list := r.sessions[session.clientIP]
+	for i, s := range list {
+		if s == session {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(r.sessions, session.clientIP)
+	} else {
+		r.sessions[session.clientIP] = list
+	}
+	r.mu.Unlock()
+}
+
+func (r *sharedUDPRelay) findSession(src *net.UDPAddr) *udpSession {
+	srcIP, ok := netipFromNetIP(src.IP)
+	if !ok || src.Port <= 0 || src.Port > 65535 {
+		return nil
+	}
+	port := uint16(src.Port)
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	list := r.sessions[srcIP]
+	if len(list) == 0 {
+		return nil
+	}
+
+	var unbound *udpSession
+	for _, s := range list {
+		s.mu.Lock()
+		closed := s.closed
+		boundPort := s.clientPort
+		s.mu.Unlock()
+		if closed {
+			continue
+		}
+		if boundPort == port {
+			return s
+		}
+		if boundPort == 0 && unbound == nil {
+			unbound = s
+		}
+	}
+	if unbound != nil {
+		// Claim the unbound session atomically for this client port to avoid
+		// racing with a second client from the same IP before worker dequeue.
+		unbound.mu.Lock()
+		if !unbound.closed && unbound.clientPort == 0 {
+			unbound.clientPort = port
+			unbound.clientAddr = cloneUDPAddr(src)
+			unbound.mu.Unlock()
+			return unbound
+		}
+		unbound.mu.Unlock()
 	}
 	return nil
+}
+
+func (r *sharedUDPRelay) serve() {
+	defer r.wg.Done()
+
+	for {
+		bufPtr := getUDPPacketBuffer()
+		n, src, err := r.conn.ReadFromUDP((*bufPtr)[:maxUDPPacketSize])
+		if err != nil {
+			putUDPPacketBuffer(bufPtr)
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			r.server.logf("udp socks: Failed to accept UDP traffic: %v", err)
+			continue
+		}
+
+		session := r.findSession(src)
+		if session == nil {
+			// Drop unauthenticated or unmatched UDP packets immediately.
+			putUDPPacketBuffer(bufPtr)
+			continue
+		}
+
+		pkt := sharedUDPPacket{
+			buf: bufPtr,
+			n:   n,
+			src: cloneUDPAddr(src),
+		}
+		select {
+		case session.inCh <- pkt:
+		case <-session.done:
+			putUDPPacketBuffer(bufPtr)
+		default:
+			putUDPPacketBuffer(bufPtr)
+		}
+	}
+}
+
+// handleAssociate handles a SOCKS5 UDP ASSOCIATE command (RFC 1928 §4 & §7).
+func (s *Server) handleAssociate(ctx context.Context, conn net.Conn, req *Request) error {
+	// Mark as initial handshake so rules like DenyPrivateIPs do not reject 0.0.0.0:0.
+	req.associateHandshake = true
+
+	_ctx, ok := s.config.Rules.Allow(ctx, req)
+	if !ok {
+		if err := sendReply(conn, ReplyRuleFailure, nil); err != nil {
+			return fmt.Errorf("failed to send reply: %w", err)
+		}
+		return fmt.Errorf("associate to %v blocked by rules", req.DestAddr)
+	}
+	if _ctx != nil {
+		ctx = _ctx
+	}
+
+	// Determine the authenticated client IP from the TCP control connection.
+	var clientRawIP net.IP
+	if req.RemoteAddr != nil && len(req.RemoteAddr.IP) > 0 {
+		clientRawIP = req.RemoteAddr.IP
+	} else {
+		clientRawIP = addrIPFromNetAddr(conn.RemoteAddr())
+	}
+	clientIP, ok := netipFromNetIP(clientRawIP)
+	if !ok || clientIP.IsUnspecified() {
+		if err := sendReply(conn, ReplyServerFailure, nil); err != nil {
+			return fmt.Errorf("failed to send reply: %w", err)
+		}
+		return errors.New("cannot determine client IP for UDP association")
+	}
+
+	// Only honor client-supplied port if DestAddr is unspecified or matches client's TCP IP.
+	var expectedClientPort uint16
+	if req.DestAddr != nil && req.DestAddr.Port > 0 && req.DestAddr.Port <= 65535 {
+		if len(req.DestAddr.IP) == 0 || req.DestAddr.IP.IsUnspecified() {
+			expectedClientPort = uint16(req.DestAddr.Port)
+		} else if destIP, valid := netipFromNetIP(req.DestAddr.IP); valid && destIP == clientIP {
+			expectedClientPort = uint16(req.DestAddr.Port)
+		}
+	}
+
+	// Compute reply IP without mutating s.config.
+	localIP := addrIPFromNetAddr(conn.LocalAddr())
+	var replyIP net.IP
+	switch {
+	case len(s.config.BindIP) > 0 && !s.config.BindIP.IsUnspecified():
+		replyIP = s.config.BindIP
+	case len(localIP) > 0 && !localIP.IsUnspecified():
+		replyIP = localIP
+	default:
+		replyIP = net.IPv4(127, 0, 0, 1)
+	}
+
+	// If a shared BindPort relay is running (via Serve), register this authenticated session.
+	if s.config.BindPort > 0 {
+		if relay := s.getSharedUDP(); relay != nil {
+			session := newUDPSession(s, ctx, req, clientIP, expectedClientPort, func(data []byte, dst *net.UDPAddr) error {
+				_, err := relay.conn.WriteToUDP(data, dst)
+				return err
+			})
+			relay.register(session)
+			defer func() {
+				relay.unregister(session)
+				session.Close()
+			}()
+
+			bindAddr := AddrSpec{IP: replyIP, Port: relay.port}
+			if err := sendReply(conn, ReplySucceeded, &bindAddr); err != nil {
+				return fmt.Errorf("failed to send reply: %w", err)
+			}
+
+			waitControlConnClose(req.bufConn, conn)
+			return nil
+		}
+	}
+
+	// Dedicated per-association UDP relay socket (RFC 1928 standard, BindPort == 0 or direct ServeConn).
+	listenIP := localIP
+	if len(listenIP) == 0 {
+		if len(s.config.BindIP) > 0 {
+			listenIP = s.config.BindIP
+		} else {
+			listenIP = net.IPv4(127, 0, 0, 1)
+		}
+	}
+	clientConn, err := net.ListenUDP("udp", &net.UDPAddr{
+		IP:   listenIP,
+		Port: s.config.BindPort,
+	})
+	if err != nil {
+		if replyErr := sendReply(conn, ReplyServerFailure, nil); replyErr != nil {
+			return fmt.Errorf("failed to send reply: %w", replyErr)
+		}
+		return fmt.Errorf("failed to bind UDP relay socket on %s: %w", net.JoinHostPort(listenIP.String(), strconv.Itoa(s.config.BindPort)), err)
+	}
+
+	actualPort := clientConn.LocalAddr().(*net.UDPAddr).Port
+	session := newUDPSession(s, ctx, req, clientIP, expectedClientPort, func(data []byte, dst *net.UDPAddr) error {
+		_, err := clientConn.WriteToUDP(data, dst)
+		return err
+	})
+
+	var readerWG sync.WaitGroup
+	readerWG.Add(1)
+	go func() {
+		defer readerWG.Done()
+		bufPtr := getUDPPacketBuffer()
+		defer putUDPPacketBuffer(bufPtr)
+		buf := *bufPtr
+
+		for {
+			n, src, readErr := clientConn.ReadFromUDP(buf[:maxUDPPacketSize])
+			if readErr != nil {
+				if session.isClosed() || errors.Is(readErr, net.ErrClosed) {
+					return
+				}
+				s.logf("udp socks: Failed to read client UDP packet: %v", readErr)
+				continue
+			}
+			session.handleClientPacket(buf[:n], src)
+		}
+	}()
+
+	defer func() {
+		// Cancel in-flight DNS lookups before closing clientConn and waiting on readerWG.
+		session.cancel()
+		_ = clientConn.Close()
+		readerWG.Wait()
+		session.Close()
+	}()
+
+	bindAddr := AddrSpec{IP: replyIP, Port: actualPort}
+	if err := sendReply(conn, ReplySucceeded, &bindAddr); err != nil {
+		return fmt.Errorf("failed to send reply: %w", err)
+	}
+
+	waitControlConnClose(req.bufConn, conn)
+	return nil
+}
+
+// waitControlConnClose blocks until the TCP control connection closes, errors,
+// or receives unexpected payload bytes.
+func waitControlConnClose(bufConn io.Reader, conn net.Conn) {
+	r := bufConn
+	if r == nil {
+		r = conn
+	}
+	var tmp [1]byte
+	_, _ = r.Read(tmp[:])
 }

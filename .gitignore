@@ -1,22 +1,26 @@
-# Compiled Object files, Static and Dynamic libs (Shared Objects)
+# Compiled object files, static and dynamic libs
 *.o
 *.a
 *.so
+*.dylib
+*.dll
 
-# Folders
+# Binaries and test outputs
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Go build artifacts
 _obj
 _test
-
-# Architecture specific extensions/prefixes
-*.[568vq]
-[568vq].out
-
-*.cgo1.go
-*.cgo2.c
-_cgo_defun.c
-_cgo_gotypes.go
-_cgo_export.*
-
+_cgo_*
 _testmain.go
 
-*.exe
+# OS and editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/

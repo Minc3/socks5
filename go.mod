@@ -1,3 +1,3 @@
-module github.com/haxii/socks5
+module github.com/Minc3/socks5
 
-go 1.12
+go 1.24
