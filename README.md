@@ -55,6 +55,18 @@ func main() {
 }
 ```
 
+## Docker
+
+The included `Dockerfile` builds the example server (`example/socks5server.go`) into a static binary on a distroless, non-root image:
+
+```sh
+docker build -t socks5 .
+docker run --rm -p 1080:1080 -e SOCKS5_USER=user -e SOCKS5_PASSWORD=password socks5
+curl -x socks5h://user:password@127.0.0.1:1080 https://example.com
+```
+
+The server is configured through environment variables: `SOCKS5_ADDR` (default `0.0.0.0:1080` in the image), `SOCKS5_USER` / `SOCKS5_PASSWORD` (enable authentication; strongly recommended), `SOCKS5_BIND_IP`, and `SOCKS5_BIND_PORT`. To use `UDP ASSOCIATE` through Docker port mapping, set `SOCKS5_BIND_PORT` to a fixed port, publish it with `-p <port>:<port>/udp`, and set `SOCKS5_BIND_IP` to an address clients can reach.
+
 ## Security Notes
 
 * **Authentication:** By default (`AuthMethods` and `Credentials` unset), the server allows unauthenticated access. Always configure `Credentials` or custom `AuthMethods` when exposing the proxy beyond loopback.
