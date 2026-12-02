@@ -47,6 +47,8 @@ type Config struct {
 	// If provided, username/password authentication is enabled
 	// by appending a UserPassAuthenticator to AuthMethods (if not already present).
 	// If not provided and AuthMethods is empty, "auth-less" mode is enabled.
+	// Because AuthMethods order wins, combining Credentials with an explicit
+	// NoAuthAuthenticator lets clients that offer no-auth skip the password check.
 	Credentials CredentialStore
 
 	// Resolver can be provided to do custom name resolution.
@@ -65,18 +67,38 @@ type Config struct {
 
 	// BindIP is the IP address advertised to clients for BIND or UDP ASSOCIATE replies.
 	// If empty or unspecified, the local IP of the client's TCP connection is used.
+	// It is advertise-only (e.g. a public address in front of NAT): UDP relay
+	// sockets listen on the TCP connection's local IP (or the Serve listener's
+	// IP for a fixed BindPort under Serve), so BindIP must route to that
+	// address. Only when the connection's local IP is unknown does the relay
+	// listen on BindIP itself.
 	BindIP net.IP
 
 	// BindPort is an optional fixed UDP port for UDP ASSOCIATE.
 	// When 0 (recommended), each UDP ASSOCIATE allocates a dedicated ephemeral
 	// UDP port bound to the lifetime of its authenticated TCP control connection.
+	// When set, associations share one socket. Serve on an IP listener opens it
+	// up front on the listener's address (all interfaces for 0.0.0.0/::) and
+	// keeps it open until Serve has returned and the last association using it
+	// has ended. Otherwise (non-IP listeners, direct ServeConn) one is opened on
+	// each connection's local IP on first use and closed as soon as the last
+	// association using it ends, so the port is not reserved between
+	// associations and bind errors surface per association.
+	//
+	// In both modes, if the client sends a non-zero DST.PORT in its UDP ASSOCIATE
+	// request with an unspecified DST.ADDR or one equal to its TCP source IP,
+	// datagrams are only accepted from that source port. Clients behind
+	// NAT that cannot know their mapped port should send 0.
 	BindPort int
 
 	// Logger can be used to provide a custom log target.
 	// Defaults to stdout.
 	Logger ErrorLogger
 
-	// Optional function for dialing out.
+	// Optional function for dialing out. Like net.Dialer.DialContext, the ctx
+	// only governs establishing the connection (it is cancelled once Dial
+	// returns, and is bounded by DialTimeout); it must not be tied to the
+	// lifetime of the returned net.Conn.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	// HandshakeTimeout limits how long a client may take to complete SOCKS5
@@ -100,8 +122,11 @@ type Server struct {
 	config      *Config
 	authMethods map[uint8]Authenticator
 
+	// udpRelays holds the reference-counted shared relays for a fixed
+	// BindPort, keyed by relayKey(listen IP) so connections arriving on
+	// different local addresses each get a relay bound where it is advertised.
 	sharedUDPMu sync.Mutex
-	sharedUDP   *sharedUDPRelay
+	udpRelays   map[string]*sharedUDPRelay
 }
 
 // New creates a new Server and validates its configuration.
@@ -235,17 +260,23 @@ func (s *Server) ListenAndServe(network, addr string) error {
 
 // Serve accepts and serves connections from listener l.
 func (s *Server) Serve(l net.Listener) error {
-	// Open a shared authenticated UDP relay if a fixed BindPort is configured.
+	// With a fixed BindPort and an IP listener, open the shared UDP relay up
+	// front on the listener's address (the wildcard for 0.0.0.0/::), so the
+	// port is reserved and bind errors surface here. Non-IP listeners (e.g.
+	// unix sockets) skip this rather than expose the port on all interfaces;
+	// relays are then opened on each connection's local IP as needed.
 	if s.config.BindPort > 0 {
-		var listenIP net.IP
-		if host, _, err := net.SplitHostPort(l.Addr().String()); err == nil {
-			listenIP = net.ParseIP(host)
+		listenIP := addrIPFromNetAddr(l.Addr())
+		listenZone := addrZoneFromNetAddr(l.Addr())
+		if len(listenIP) > 0 {
+			// Hold a reference for the lifetime of Serve; associations hold
+			// their own, so the relay outlives Serve until they finish.
+			_, release, err := s.acquireSharedUDP(listenIP, listenZone)
+			if err != nil {
+				return err
+			}
+			defer release()
 		}
-		relay, err := s.startSharedUDP(listenIP, s.config.BindPort)
-		if err != nil {
-			return err
-		}
-		defer s.stopSharedUDP(relay)
 	}
 
 	for {

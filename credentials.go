@@ -1,6 +1,9 @@
 package socks5
 
-import "crypto/subtle"
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+)
 
 // CredentialStore is used to support user/pass authentication.
 type CredentialStore interface {
@@ -12,12 +15,13 @@ type StaticCredentials map[string]string
 
 // Valid checks whether the username and password match the stored credentials
 // using constant-time comparison to mitigate timing side-channel attacks.
+// Both values are hashed to a fixed length first, because
+// subtle.ConstantTimeCompare returns immediately on a length mismatch and would
+// otherwise leak the stored password's length.
 func (s StaticCredentials) Valid(user, password string) bool {
 	pass, ok := s[user]
-	if !ok {
-		// Perform a dummy constant-time comparison to reduce timing variance.
-		subtle.ConstantTimeCompare([]byte(password), []byte(password))
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(password), []byte(pass)) == 1
+	given := sha256.Sum256([]byte(password))
+	want := sha256.Sum256([]byte(pass))
+	match := subtle.ConstantTimeCompare(given[:], want[:]) == 1
+	return ok && match
 }

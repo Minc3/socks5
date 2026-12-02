@@ -98,3 +98,41 @@ func TestDenyPrivateIPs(t *testing.T) {
 		t.Error("expected UDP datagram to private/metadata IP to be denied")
 	}
 }
+
+func TestIsPrivateOrSpecialIP_IPv6Aliases(t *testing.T) {
+	denied := []string{
+		"2002:a9fe:a9fe::1",           // 6to4 embedding 169.254.169.254
+		"2002:7f00:1::1",              // 6to4 embedding 127.0.0.1
+		"2002:0a00:0001::1",           // 6to4 embedding 10.0.0.1
+		"::a9fe:a9fe",                 // deprecated IPv4-compatible
+		"fec0::1",                     // deprecated site-local
+		"2001:0:a9fe:a9fe::ffff:ffff", // Teredo with server 169.254.169.254
+		"2001:0:808:808::80ff:fffe",   // Teredo with client 127.0.0.1 (inverted)
+	}
+	for _, s := range denied {
+		if !IsPrivateOrSpecialIP(net.ParseIP(s)) {
+			t.Errorf("expected %s to be private/special", s)
+		}
+	}
+	// 6to4 embedding a public IPv4 address (8.8.8.8) remains allowed.
+	if IsPrivateOrSpecialIP(net.ParseIP("2002:0808:0808::1")) {
+		t.Errorf("expected 6to4 of public IPv4 to be allowed")
+	}
+	// Teredo with public server (8.8.8.8) and public client (1.1.1.1) remains allowed.
+	if IsPrivateOrSpecialIP(net.ParseIP("2001:0:808:808::fefe:fefe")) {
+		t.Errorf("expected Teredo of public IPv4s to be allowed")
+	}
+}
+
+func TestRequestIsAssociateHandshake(t *testing.T) {
+	var nilReq *Request
+	if nilReq.IsAssociateHandshake() {
+		t.Fatal("nil request must not be a handshake")
+	}
+	if (&Request{Command: CommandAssociate}).IsAssociateHandshake() {
+		t.Fatal("per-datagram request must not be a handshake")
+	}
+	if !(&Request{Command: CommandAssociate, associateHandshake: true}).IsAssociateHandshake() {
+		t.Fatal("expected handshake")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -177,7 +178,34 @@ func addrIPFromNetAddr(a net.Addr) net.IP {
 		if err != nil {
 			return nil
 		}
+		// net.ParseIP rejects zoned hosts; the zone is recovered separately by
+		// addrZoneFromNetAddr.
+		if i := strings.LastIndexByte(host, '%'); i >= 0 {
+			host = host[:i]
+		}
 		return net.ParseIP(host)
+	}
+}
+
+// addrZoneFromNetAddr returns the IPv6 zone of a, if any. Binding a link-local
+// address requires its zone, which addrIPFromNetAddr drops.
+func addrZoneFromNetAddr(a net.Addr) string {
+	switch v := a.(type) {
+	case *net.TCPAddr:
+		return v.Zone
+	case *net.UDPAddr:
+		return v.Zone
+	case nil:
+		return ""
+	default:
+		host, _, err := net.SplitHostPort(a.String())
+		if err != nil {
+			return ""
+		}
+		if i := strings.LastIndexByte(host, '%'); i >= 0 {
+			return host[i+1:]
+		}
+		return ""
 	}
 }
 
@@ -343,32 +371,41 @@ func (u *udpSession) handleClientPacket(packet []byte, src *net.UDPAddr) {
 		}
 	}
 
-	if u.server.config.Rules != nil {
-		_, allowed := u.server.config.Rules.Allow(ctx, udpReq)
-		if !allowed {
-			u.server.logf("udp socks: UDP packet to %v blocked by rules", udpReq.RealDestAddr())
-			return
-		}
-	}
-
 	realDest := udpReq.RealDestAddr()
 	if realDest == nil || realDest.Port <= 0 || realDest.Port > 65535 {
 		return
 	}
 
-	destIP := realDest.IP
-	if len(destIP) == 0 && realDest.FQDN != "" {
+	// Resolve an FQDN-only rewritten destination with the configured Resolver
+	// before evaluating rules, so RuleSets see the IP that will actually be used.
+	if len(realDest.IP) == 0 && realDest.FQDN != "" {
 		resolveCtx, cancel := u.server.withDialTimeout(ctx)
-		_, ip, resolveErr := DNSResolver{}.Resolve(resolveCtx, realDest.FQDN)
-		cancel()
+		defer cancel()
+		_ctx, ip, resolveErr := u.server.config.Resolver.Resolve(resolveCtx, realDest.FQDN)
 		if resolveErr != nil {
 			u.server.logf("udp socks: Failed to resolve rewritten destination %q: %v", realDest.FQDN, resolveErr)
 			return
 		}
-		destIP = ip
+		if _ctx != nil {
+			// Keep values attached by the Resolver for Rules. The context stays
+			// live (and tied to the session) until this packet is handled.
+			ctx = _ctx
+		}
+		resolved := *realDest
+		resolved.IP = ip
+		realDest = &resolved
+		udpReq.realDestAddr = realDest
 	}
 
-	targetAddr, ok := netipFromNetIP(destIP)
+	if u.server.config.Rules != nil {
+		_, allowed := u.server.config.Rules.Allow(ctx, udpReq)
+		if !allowed {
+			u.server.logf("udp socks: UDP packet to %v blocked by rules", realDest)
+			return
+		}
+	}
+
+	targetAddr, ok := netipFromNetIP(realDest.IP)
 	if !ok || targetAddr.IsUnspecified() {
 		return
 	}
@@ -517,57 +554,104 @@ type sharedUDPRelay struct {
 	conn   *net.UDPConn
 	port   int
 
+	// key is the relay's entry in Server.udpRelays. refs counts its holders
+	// (a running Serve and each active association); both are guarded by
+	// Server.sharedUDPMu, and the relay is stopped when refs drops to zero.
+	key  string
+	refs int
+
 	mu       sync.RWMutex
 	sessions map[netip.Addr][]*udpSession
 	wg       sync.WaitGroup
 }
 
-func (s *Server) startSharedUDP(listenIP net.IP, port int) (*sharedUDPRelay, error) {
+// listenSharedUDP opens and starts serving a shared relay socket without
+// publishing it on the Server.
+func (s *Server) listenSharedUDP(listenIP net.IP, zone string, port int) (*sharedUDPRelay, error) {
 	c, err := net.ListenUDP("udp", &net.UDPAddr{
 		IP:   listenIP,
 		Port: port,
+		Zone: zone,
 	})
 	if err != nil {
 		return nil, err
 	}
-	actualPort := c.LocalAddr().(*net.UDPAddr).Port
-
 	relay := &sharedUDPRelay{
 		server:   s,
 		conn:     c,
-		port:     actualPort,
+		port:     c.LocalAddr().(*net.UDPAddr).Port,
 		sessions: make(map[netip.Addr][]*udpSession),
 	}
-
-	s.sharedUDPMu.Lock()
-	s.sharedUDP = relay
-	s.sharedUDPMu.Unlock()
-
 	relay.wg.Add(1)
 	go relay.serve()
-
 	return relay, nil
 }
 
-func (s *Server) getSharedUDP() *sharedUDPRelay {
-	s.sharedUDPMu.Lock()
-	relay := s.sharedUDP
-	s.sharedUDPMu.Unlock()
-	return relay
+// relayKey normalizes a listen IP into a Server.udpRelays key. All forms of the
+// unspecified address share the wildcard key "", since they bind the same
+// socket. The zone is part of the key, as the same link-local address on
+// different interfaces needs a distinct socket.
+func relayKey(ip net.IP, zone string) string {
+	if len(ip) == 0 || ip.IsUnspecified() {
+		return ""
+	}
+	if zone != "" {
+		return ip.String() + "%" + zone
+	}
+	return ip.String()
 }
 
-func (s *Server) stopSharedUDP(relay *sharedUDPRelay) {
-	if relay == nil {
-		return
-	}
+// acquireSharedUDP returns a reference to the shared relay for the fixed
+// BindPort that serves listenIP, opening one if none is running. A wildcard
+// relay (opened by Serve on 0.0.0.0/::) serves every address. Relays are reference
+// counted across Serve and associations, so an association keeps working after
+// Serve returns, and a relay opened for direct ServeConn use is closed once its
+// last association ends. The returned release func must be called exactly once
+// the holder is done; extra calls are ignored.
+func (s *Server) acquireSharedUDP(listenIP net.IP, zone string) (*sharedUDPRelay, func(), error) {
 	s.sharedUDPMu.Lock()
-	if s.sharedUDP == relay {
-		s.sharedUDP = nil
-	}
-	s.sharedUDPMu.Unlock()
+	defer s.sharedUDPMu.Unlock()
 
-	_ = relay.conn.Close()
-	relay.wg.Wait()
+	key := relayKey(listenIP, zone)
+	relay := s.udpRelays[key]
+	if relay == nil {
+		relay = s.udpRelays[""]
+	}
+	if relay == nil {
+		var err error
+		relay, err = s.listenSharedUDP(listenIP, zone, s.config.BindPort)
+		if err != nil {
+			return nil, nil, err
+		}
+		relay.key = key
+		if s.udpRelays == nil {
+			s.udpRelays = make(map[string]*sharedUDPRelay)
+		}
+		s.udpRelays[key] = relay
+	}
+
+	relay.refs++
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			s.sharedUDPMu.Lock()
+			relay.refs--
+			stop := relay.refs == 0
+			if stop {
+				if s.udpRelays[relay.key] == relay {
+					delete(s.udpRelays, relay.key)
+				}
+				// Close while holding the lock so a concurrent acquire cannot
+				// race to rebind the same port before it is released.
+				_ = relay.conn.Close()
+			}
+			s.sharedUDPMu.Unlock()
+			if stop {
+				relay.wg.Wait()
+			}
+		})
+	}
+	return relay, release, nil
 }
 
 func (r *sharedUDPRelay) register(session *udpSession) {
@@ -751,47 +835,58 @@ func (s *Server) handleAssociate(ctx context.Context, conn net.Conn, req *Reques
 		replyIP = net.IPv4(127, 0, 0, 1)
 	}
 
-	// If a shared BindPort relay is running (via Serve), register this authenticated session.
-	if s.config.BindPort > 0 {
-		if relay := s.getSharedUDP(); relay != nil {
-			session := newUDPSession(s, ctx, req, clientIP, expectedClientPort, func(data []byte, dst *net.UDPAddr) error {
-				_, err := relay.conn.WriteToUDP(data, dst)
-				return err
-			})
-			relay.register(session)
-			defer func() {
-				relay.unregister(session)
-				session.Close()
-			}()
-
-			bindAddr := AddrSpec{IP: replyIP, Port: relay.port}
-			if err := sendReply(conn, ReplySucceeded, &bindAddr); err != nil {
-				return fmt.Errorf("failed to send reply: %w", err)
-			}
-
-			waitControlConnClose(req.bufConn, conn)
-			return nil
-		}
-	}
-
-	// Dedicated per-association UDP relay socket (RFC 1928 standard, BindPort == 0 or direct ServeConn).
 	listenIP := localIP
-	if len(listenIP) == 0 {
-		if len(s.config.BindIP) > 0 {
+	// Keep the local zone so a link-local IPv6 local address can be bound.
+	listenZone := addrZoneFromNetAddr(conn.LocalAddr())
+	// Never bind the wildcard address: it would expose the relay on every
+	// interface and clash with live specific-IP relays on a fixed BindPort.
+	if len(listenIP) == 0 || listenIP.IsUnspecified() {
+		listenZone = ""
+		if len(s.config.BindIP) > 0 && !s.config.BindIP.IsUnspecified() {
 			listenIP = s.config.BindIP
 		} else {
 			listenIP = net.IPv4(127, 0, 0, 1)
 		}
 	}
-	clientConn, err := net.ListenUDP("udp", &net.UDPAddr{
-		IP:   listenIP,
-		Port: s.config.BindPort,
-	})
+
+	// With a fixed BindPort, multiplex this authenticated session onto the
+	// reference-counted shared relay (opened by Serve, or here on first use).
+	if s.config.BindPort > 0 {
+		relay, release, err := s.acquireSharedUDP(listenIP, listenZone)
+		if err != nil {
+			if replyErr := sendReply(conn, ReplyServerFailure, nil); replyErr != nil {
+				return fmt.Errorf("failed to send reply: %w", replyErr)
+			}
+			return fmt.Errorf("failed to bind shared UDP relay on %s: %w", net.JoinHostPort(listenIP.String(), strconv.Itoa(s.config.BindPort)), err)
+		}
+		defer release()
+
+		session := newUDPSession(s, ctx, req, clientIP, expectedClientPort, func(data []byte, dst *net.UDPAddr) error {
+			_, err := relay.conn.WriteToUDP(data, dst)
+			return err
+		})
+		relay.register(session)
+		defer func() {
+			relay.unregister(session)
+			session.Close()
+		}()
+
+		bindAddr := AddrSpec{IP: replyIP, Port: relay.port}
+		if err := sendReply(conn, ReplySucceeded, &bindAddr); err != nil {
+			return fmt.Errorf("failed to send reply: %w", err)
+		}
+
+		waitControlConnClose(req.bufConn, conn)
+		return nil
+	}
+
+	// Dedicated per-association ephemeral UDP relay socket (RFC 1928 standard, BindPort == 0).
+	clientConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: listenIP, Zone: listenZone})
 	if err != nil {
 		if replyErr := sendReply(conn, ReplyServerFailure, nil); replyErr != nil {
 			return fmt.Errorf("failed to send reply: %w", replyErr)
 		}
-		return fmt.Errorf("failed to bind UDP relay socket on %s: %w", net.JoinHostPort(listenIP.String(), strconv.Itoa(s.config.BindPort)), err)
+		return fmt.Errorf("failed to bind UDP relay socket on %s: %w", listenIP, err)
 	}
 
 	actualPort := clientConn.LocalAddr().(*net.UDPAddr).Port

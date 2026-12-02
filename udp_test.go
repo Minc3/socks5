@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -699,4 +700,315 @@ func FuzzParseUDPPacket(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, _, _ = parseUDPPacket(data)
 	})
+}
+
+type fqdnRewriter struct{ to *AddrSpec }
+
+func (r fqdnRewriter) Rewrite(ctx context.Context, _ *Request) (context.Context, *AddrSpec) {
+	return ctx, r.to
+}
+
+type recordingResolver struct {
+	mu    sync.Mutex
+	names []string
+	ip    net.IP
+}
+
+func (r *recordingResolver) Resolve(ctx context.Context, name string) (context.Context, net.IP, error) {
+	r.mu.Lock()
+	r.names = append(r.names, name)
+	r.mu.Unlock()
+	return ctx, r.ip, nil
+}
+
+type recordingRules struct {
+	mu   sync.Mutex
+	seen []*AddrSpec
+}
+
+func (r *recordingRules) Allow(ctx context.Context, req *Request) (context.Context, bool) {
+	if !req.IsAssociateHandshake() {
+		r.mu.Lock()
+		d := *req.RealDestAddr()
+		r.seen = append(r.seen, &d)
+		r.mu.Unlock()
+	}
+	return ctx, true
+}
+
+// A rewriter returning an FQDN-only destination must be resolved with the
+// configured Resolver, and RuleSets must see the resolved IP.
+func TestUDPAssociate_RewrittenFQDNUsesConfiguredResolver(t *testing.T) {
+	_, echoAddr := startUDPEchoServer(t)
+	res := &recordingResolver{ip: net.IPv4(127, 0, 0, 1)}
+	rules := &recordingRules{}
+	serv, err := New(&Config{
+		Resolver: res,
+		Rules:    rules,
+		Rewriter: fqdnRewriter{to: &AddrSpec{FQDN: "echo.internal", Port: echoAddr.Port}},
+		Logger:   log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer l.Close()
+	go func() { _ = serv.Serve(l) }()
+
+	clientUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen client udp: %v", err)
+	}
+	defer clientUDP.Close()
+
+	tcpConn, relayAddr := doUDPAssociate(t, l.Addr().String(), "", "", 0)
+	defer tcpConn.Close()
+
+	// Original target is irrelevant; the rewriter redirects to echo.internal.
+	orig := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 1), Port: 9}
+	if _, err := clientUDP.WriteToUDP(makeSOCKS5UDPPacket(orig, []byte("hi")), relayAddr); err != nil {
+		t.Fatalf("write udp: %v", err)
+	}
+	resp := make([]byte, 1024)
+	_ = clientUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := clientUDP.ReadFromUDP(resp)
+	if err != nil {
+		t.Fatalf("read udp resp: %v", err)
+	}
+	if _, payload, err := parseUDPPacket(resp[:n]); err != nil || string(payload) != "hi" {
+		t.Fatalf("unexpected response payload %q err=%v", payload, err)
+	}
+
+	res.mu.Lock()
+	names := append([]string(nil), res.names...)
+	res.mu.Unlock()
+	if len(names) != 1 || names[0] != "echo.internal" {
+		t.Fatalf("configured resolver not used for rewritten FQDN: %v", names)
+	}
+	rules.mu.Lock()
+	defer rules.mu.Unlock()
+	if len(rules.seen) != 1 || !rules.seen[0].IP.Equal(net.IPv4(127, 0, 0, 1)) {
+		t.Fatalf("rules did not see resolved IP: %+v", rules.seen)
+	}
+}
+
+// With a fixed BindPort and ServeConn driven directly (no Serve), concurrent
+// associations must share one lazily started relay, which is released when the
+// last association ends.
+func TestUDPAssociate_FixedBindPort_DirectServeConn(t *testing.T) {
+	_, echoAddr := startUDPEchoServer(t)
+
+	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("probe udp port: %v", err)
+	}
+	fixedPort := probe.LocalAddr().(*net.UDPAddr).Port
+	_ = probe.Close()
+
+	serv, err := New(&Config{
+		BindPort: fixedPort,
+		Logger:   log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer l.Close()
+
+	var serveWG sync.WaitGroup
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			serveWG.Add(1)
+			go func() {
+				defer serveWG.Done()
+				_ = serv.ServeConn(conn)
+			}()
+		}
+	}()
+
+	var tcpConns []net.Conn
+	for i := 0; i < 2; i++ {
+		clientUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen client udp: %v", err)
+		}
+		defer clientUDP.Close()
+		clientPort := uint16(clientUDP.LocalAddr().(*net.UDPAddr).Port)
+
+		tcpConn, relayAddr := doUDPAssociate(t, l.Addr().String(), "", "", clientPort)
+		tcpConns = append(tcpConns, tcpConn)
+		if relayAddr.Port != fixedPort {
+			t.Fatalf("association %d: expected fixed port %d, got %d", i, fixedPort, relayAddr.Port)
+		}
+
+		if _, err := clientUDP.WriteToUDP(makeSOCKS5UDPPacket(echoAddr, []byte("ping")), relayAddr); err != nil {
+			t.Fatalf("write udp: %v", err)
+		}
+		resp := make([]byte, 1024)
+		_ = clientUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := clientUDP.ReadFromUDP(resp)
+		if err != nil {
+			t.Fatalf("association %d: read udp resp: %v", i, err)
+		}
+		if _, payload, err := parseUDPPacket(resp[:n]); err != nil || string(payload) != "ping" {
+			t.Fatalf("association %d: unexpected payload %q err=%v", i, payload, err)
+		}
+	}
+
+	for _, c := range tcpConns {
+		_ = c.Close()
+	}
+	serveWG.Wait()
+
+	serv.sharedUDPMu.Lock()
+	lazy := len(serv.udpRelays)
+	serv.sharedUDPMu.Unlock()
+	if lazy != 0 {
+		t.Fatal("lazy shared relay not released after last association closed")
+	}
+	// The port must be free again.
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: fixedPort})
+	if err != nil {
+		t.Fatalf("fixed port not released: %v", err)
+	}
+	_ = c.Close()
+}
+
+// An association started under Serve must keep relaying after Serve returns,
+// and the fixed port must be released once that association ends.
+func TestUDPAssociate_FixedBindPort_OutlivesServe(t *testing.T) {
+	_, echoAddr := startUDPEchoServer(t)
+
+	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("probe udp port: %v", err)
+	}
+	fixedPort := probe.LocalAddr().(*net.UDPAddr).Port
+	_ = probe.Close()
+
+	serv, err := New(&Config{BindPort: fixedPort, Logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- serv.Serve(l) }()
+
+	clientUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen client udp: %v", err)
+	}
+	defer clientUDP.Close()
+	clientPort := uint16(clientUDP.LocalAddr().(*net.UDPAddr).Port)
+
+	tcpConn, relayAddr := doUDPAssociate(t, l.Addr().String(), "", "", clientPort)
+
+	_ = l.Close()
+	select {
+	case <-serveDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not return after listener close")
+	}
+
+	if _, err := clientUDP.WriteToUDP(makeSOCKS5UDPPacket(echoAddr, []byte("still here")), relayAddr); err != nil {
+		t.Fatalf("write udp: %v", err)
+	}
+	resp := make([]byte, 1024)
+	_ = clientUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := clientUDP.ReadFromUDP(resp)
+	if err != nil {
+		t.Fatalf("relay stopped after Serve returned: %v", err)
+	}
+	if _, payload, err := parseUDPPacket(resp[:n]); err != nil || string(payload) != "still here" {
+		t.Fatalf("unexpected payload %q err=%v", payload, err)
+	}
+
+	_ = tcpConn.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		serv.sharedUDPMu.Lock()
+		remaining := len(serv.udpRelays)
+		serv.sharedUDPMu.Unlock()
+		if remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("shared relay not released after last association closed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: fixedPort})
+	if err != nil {
+		t.Fatalf("fixed port not released: %v", err)
+	}
+	_ = c.Close()
+}
+
+// Serve on a wildcard listener opens one wildcard relay up front, so datagrams
+// to any local address (e.g. a BindIP on another interface) are received.
+func TestUDPAssociate_FixedBindPort_WildcardListener(t *testing.T) {
+	_, echoAddr := startUDPEchoServer(t)
+
+	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("probe udp port: %v", err)
+	}
+	fixedPort := probe.LocalAddr().(*net.UDPAddr).Port
+	_ = probe.Close()
+
+	serv, err := New(&Config{BindPort: fixedPort, Logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	l, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer l.Close()
+	go func() { _ = serv.Serve(l) }()
+
+	clientUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen client udp: %v", err)
+	}
+	defer clientUDP.Close()
+	clientPort := uint16(clientUDP.LocalAddr().(*net.UDPAddr).Port)
+
+	port := l.Addr().(*net.TCPAddr).Port
+	tcpConn, relayAddr := doUDPAssociate(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), "", "", clientPort)
+	defer tcpConn.Close()
+
+	serv.sharedUDPMu.Lock()
+	_, wildcard := serv.udpRelays[""]
+	_, local := serv.udpRelays["127.0.0.1"]
+	serv.sharedUDPMu.Unlock()
+	if !wildcard || local {
+		t.Fatalf("expected a single wildcard relay, got wildcard=%v local=%v", wildcard, local)
+	}
+
+	if _, err := clientUDP.WriteToUDP(makeSOCKS5UDPPacket(echoAddr, []byte("w")), relayAddr); err != nil {
+		t.Fatalf("write udp: %v", err)
+	}
+	resp := make([]byte, 1024)
+	_ = clientUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := clientUDP.ReadFromUDP(resp)
+	if err != nil {
+		t.Fatalf("read udp resp: %v", err)
+	}
+	if _, payload, err := parseUDPPacket(resp[:n]); err != nil || string(payload) != "w" {
+		t.Fatalf("unexpected payload %q err=%v", payload, err)
+	}
 }

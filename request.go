@@ -155,6 +155,15 @@ func (r *Request) RealDestAddr() *AddrSpec {
 	return r.DestAddr
 }
 
+// IsAssociateHandshake reports whether r is the initial UDP ASSOCIATE request
+// received on the TCP control connection, as opposed to a per-datagram UDP
+// target authorization request. For the handshake, DestAddr carries the
+// client's own expected source address (often 0.0.0.0:0), not a remote target,
+// so custom RuleSets can use this to skip destination checks.
+func (r *Request) IsAssociateHandshake() bool {
+	return r != nil && r.Command == CommandAssociate && r.associateHandshake
+}
+
 // NewRequest parses a new SOCKS5 Request from the reader.
 func NewRequest(bufConn io.Reader) (*Request, error) {
 	// Read the version, command, and reserved bytes
@@ -221,6 +230,12 @@ func (s *Server) handleRequest(req *Request, conn net.Conn) error {
 			ctx = context.WithoutCancel(_ctx)
 		}
 		dest.IP = addr
+	}
+
+	// Mark the UDP ASSOCIATE control request before rewriting so a Rewriter
+	// (like a RuleSet) can tell it apart from per-datagram requests.
+	if req.Command == CommandAssociate {
+		req.associateHandshake = true
 	}
 
 	// Apply any address rewrites
