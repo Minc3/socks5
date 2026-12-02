@@ -65,7 +65,19 @@ docker run --rm -p 1080:1080 -e SOCKS5_USER=user -e SOCKS5_PASSWORD=password soc
 curl -x socks5h://user:password@127.0.0.1:1080 https://example.com
 ```
 
-The server is configured through environment variables: `SOCKS5_ADDR` (default `0.0.0.0:1080` in the image), `SOCKS5_USER` / `SOCKS5_PASSWORD` (enable authentication; strongly recommended), `SOCKS5_BIND_IP`, and `SOCKS5_BIND_PORT`. To use `UDP ASSOCIATE` through Docker port mapping, set `SOCKS5_BIND_PORT` to a fixed port, publish it with `-p <port>:<port>/udp`, and set `SOCKS5_BIND_IP` to an address clients can reach.
+The server is configured through environment variables:
+
+| Variable | Alias | Description |
+|---|---|---|
+| `SOCKS5_ADDR` | | Listen address; overrides `PROXY_HOST`/`PROXY_PORT` |
+| `PROXY_HOST` | | Listen host (default `0.0.0.0` in the image) |
+| `PROXY_PORT` | | Listen port (default `1080` in the image) |
+| `SOCKS5_USER` | `PROXY_USER` | Username; enables authentication (strongly recommended) |
+| `SOCKS5_PASSWORD` | `PROXY_PASS` | Password |
+| `SOCKS5_BIND_IP` | | IP advertised to clients in `UDP ASSOCIATE` replies |
+| `SOCKS5_BIND_PORT` | | Fixed UDP relay port for `UDP ASSOCIATE` |
+
+The `PROXY_*` names match the [`cooolin/socks5`](https://hub.docker.com/r/cooolin/socks5) image, so its `docker run` / compose configuration works unchanged. When both a `SOCKS5_*` name and its alias are set, the `SOCKS5_*` name wins. To use `UDP ASSOCIATE` through Docker port mapping, set `SOCKS5_BIND_PORT` to a fixed port, publish it with `-p <port>:<port>/udp`, and set `SOCKS5_BIND_IP` to an address clients can reach.
 
 ## Security Notes
 

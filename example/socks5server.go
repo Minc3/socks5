@@ -12,13 +12,21 @@ import (
 // Configuration is read from the environment so the same binary works both
 // locally and inside a container:
 //
-//	SOCKS5_ADDR      listen address (default "127.0.0.1:8000")
-//	SOCKS5_USER      username; enables RFC 1929 auth together with SOCKS5_PASSWORD
-//	SOCKS5_PASSWORD  password for SOCKS5_USER
+//	SOCKS5_ADDR      listen address; overrides PROXY_HOST/PROXY_PORT (default "127.0.0.1:8000")
+//	PROXY_HOST       listen host, used when SOCKS5_ADDR is unset (default "127.0.0.1")
+//	PROXY_PORT       listen port, used when SOCKS5_ADDR is unset (default "8000")
+//	SOCKS5_USER      username; enables RFC 1929 auth together with SOCKS5_PASSWORD (alias: PROXY_USER)
+//	SOCKS5_PASSWORD  password for SOCKS5_USER (alias: PROXY_PASS)
 //	SOCKS5_BIND_IP   IP advertised to clients in UDP ASSOCIATE replies (default "127.0.0.1")
 //	SOCKS5_BIND_PORT fixed UDP relay port for UDP ASSOCIATE (default 0 = ephemeral per session)
+//
+// The PROXY_* names are accepted for drop-in compatibility with the
+// cooolin/socks5 Docker image; the SOCKS5_* names take precedence when both are set.
 func main() {
-	addr := getenv("SOCKS5_ADDR", "127.0.0.1:8000")
+	addr := os.Getenv("SOCKS5_ADDR")
+	if addr == "" {
+		addr = net.JoinHostPort(getenv("PROXY_HOST", "127.0.0.1"), getenv("PROXY_PORT", "8000"))
+	}
 
 	conf := &socks5.Config{
 		BindIP: net.IPv4(127, 0, 0, 1),
@@ -40,12 +48,13 @@ func main() {
 		conf.BindPort = port
 	}
 
-	user, pass := os.Getenv("SOCKS5_USER"), os.Getenv("SOCKS5_PASSWORD")
+	user := getenv("SOCKS5_USER", os.Getenv("PROXY_USER"))
+	pass := getenv("SOCKS5_PASSWORD", os.Getenv("PROXY_PASS"))
 	switch {
 	case user != "" && pass != "":
 		conf.Credentials = socks5.StaticCredentials{user: pass}
 	case user != "" || pass != "":
-		log.Fatal("SOCKS5_USER and SOCKS5_PASSWORD must be set together")
+		log.Fatal("a username and password must be set together (SOCKS5_USER/SOCKS5_PASSWORD or PROXY_USER/PROXY_PASS)")
 	default:
 		log.Printf("warning: no credentials configured, accepting unauthenticated clients on %s", addr)
 	}
