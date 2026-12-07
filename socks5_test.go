@@ -325,4 +325,79 @@ func TestNew_ConfigValidationAndIsolation(t *testing.T) {
 	if _, ok := s.authMethods[AuthMethodUserPass]; !ok {
 		t.Fatal("expected UserPassAuthenticator to be registered when Credentials is set")
 	}
+
+	// Invalid BindIP length
+	if _, err := New(&Config{BindIP: net.IP{1, 2, 3}}); err == nil {
+		t.Fatal("expected error for malformed BindIP")
+	}
+
+	// Invalid Authenticator claiming AuthMethodNoAcceptable (0xFF)
+	if _, err := New(&Config{AuthMethods: []Authenticator{badAuthCode{}}}); err == nil {
+		t.Fatal("expected error for Authenticator with code 0xFF")
+	}
+}
+
+type badAuthCode struct{}
+
+func (badAuthCode) Authenticate(r io.Reader, w io.Writer) (*AuthContext, error) { return nil, nil }
+func (badAuthCode) GetCode() uint8                                              { return AuthMethodNoAcceptable }
+
+func TestServer_LogSanitization(t *testing.T) {
+	var logBuf bytes.Buffer
+	s, err := New(&Config{
+		Logger: log.New(&logBuf, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	s.logf("socks: failed to resolve %v", errors.New("lookup evil\r\nFAKE LINE\x1b[31m: no such host"))
+	out := logBuf.String()
+	// log.Logger appends one trailing newline; there must be no embedded CR, LF, or ESC.
+	trimmed := bytes.TrimSuffix([]byte(out), []byte("\n"))
+	if bytes.ContainsAny(trimmed, "\r\n\x1b") {
+		t.Fatalf("SECURITY FAILURE: unsanitized control characters in log output: %q", out)
+	}
+}
+
+func TestSOCKS5_SendReplyWriteDeadline(t *testing.T) {
+	serv, err := New(&Config{
+		HandshakeTimeout: 80 * time.Millisecond,
+		Rules:            PermitNone(),
+		Logger:           log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- serv.ServeConn(c1)
+	}()
+
+	// Complete auth and read the 2-byte auth reply so ServeConn proceeds to handleRequest.
+	if _, err := c2.Write([]byte{socks5Version, 1, AuthMethodNoAuth}); err != nil {
+		t.Fatalf("write auth: %v", err)
+	}
+	authReply := make([]byte, 2)
+	if _, err := io.ReadFull(c2, authReply); err != nil {
+		t.Fatalf("read auth reply: %v", err)
+	}
+
+	// Send CONNECT request, then deliberately stop reading so sendReply blocks on net.Pipe.
+	if _, err := c2.Write([]byte{socks5Version, CommandConnect, 0, AddressIPv4, 127, 0, 0, 1, 0, 80}); err != nil {
+		t.Fatalf("write connect: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected write timeout error when client stalls reading reply")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeConn hung indefinitely in sendReply without write deadline")
+	}
 }

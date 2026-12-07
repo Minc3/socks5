@@ -124,6 +124,57 @@ func TestIsPrivateOrSpecialIP_IPv6Aliases(t *testing.T) {
 	}
 }
 
+func TestIsPrivateOrSpecialIP_SpecialRangesAndBoundaries(t *testing.T) {
+	denied := []string{
+		"192.0.2.1",              // TEST-NET-1
+		"198.51.100.1",           // TEST-NET-2
+		"203.0.113.1",            // TEST-NET-3
+		"192.88.99.1",            // Deprecated 6to4 relay anycast
+		"198.18.0.1",             // Benchmarking start
+		"198.19.255.254",         // Benchmarking end
+		"::ffff:0:127.0.0.1",     // RFC 2765 SIIT IPv4-translated
+		"::ffff:0:169.254.169.254",
+		"2001:10::1",             // ORCHID
+		"2001:20::1",             // ORCHIDv2
+		"3fff::1",                // RFC 9637 IPv6 documentation
+		"5f00::1",                // RFC 9602 SRv6 SIDs
+		"fd12:3456:789a::1",      // IPv6 ULA
+		"ff02::1",                // IPv6 multicast
+	}
+	for _, s := range denied {
+		if !IsPrivateOrSpecialIP(net.ParseIP(s)) {
+			t.Errorf("expected %s to be denied as private/special", s)
+		}
+	}
+
+	// Public boundary addresses adjacent to blocked ranges must remain allowed.
+	allowed := []string{
+		"1.0.0.1",
+		"9.255.255.255",
+		"11.0.0.1",
+		"100.63.255.255",
+		"100.128.0.1",
+		"172.15.255.255",
+		"172.32.0.1",
+		"192.0.1.1",
+		"192.0.3.1",
+		"198.17.255.255",
+		"198.20.0.1",
+		"223.255.255.255",
+		"2001:4860:4860::8888", // Google Public DNS IPv6
+		"2606:4700:4700::1111", // Cloudflare IPv6
+		"3ffe::1",
+		"4000::1",
+		"5eff::1",
+		"5f01::1",
+	}
+	for _, s := range allowed {
+		if IsPrivateOrSpecialIP(net.ParseIP(s)) {
+			t.Errorf("expected public boundary IP %s to be allowed", s)
+		}
+	}
+}
+
 func TestRequestIsAssociateHandshake(t *testing.T) {
 	var nilReq *Request
 	if nilReq.IsAssociateHandshake() {

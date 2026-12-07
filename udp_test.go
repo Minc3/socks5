@@ -562,7 +562,7 @@ func TestUDPAssociate_UnsolicitedInboundDropped(t *testing.T) {
 		t.Fatalf("listen client udp: %v", err)
 	}
 	defer clientUDP.Close()
-	clientAddr := clientUDP.LocalAddr().(*net.UDPAddr)
+	clientAddr := clientUDP.LocalAddr().(*net.UDPAddr).AddrPort()
 
 	received := make(chan []byte, 4)
 	session := newUDPSession(
@@ -570,8 +570,8 @@ func TestUDPAssociate_UnsolicitedInboundDropped(t *testing.T) {
 		t.Context(),
 		&Request{RemoteAddr: &AddrSpec{IP: net.IPv4(127, 0, 0, 1), Port: 12345}},
 		netip.MustParseAddr("127.0.0.1"),
-		uint16(clientAddr.Port),
-		func(data []byte, dst *net.UDPAddr) error {
+		clientAddr.Port(),
+		func(data []byte, dst netip.AddrPort) error {
 			cp := append([]byte(nil), data...)
 			received <- cp
 			return nil
@@ -1010,5 +1010,216 @@ func TestUDPAssociate_FixedBindPort_WildcardListener(t *testing.T) {
 	}
 	if _, payload, err := parseUDPPacket(resp[:n]); err != nil || string(payload) != "w" {
 		t.Fatalf("unexpected payload %q err=%v", payload, err)
+	}
+}
+
+// Serve on a dual-stack [::] listener with fixed BindPort must relay IPv4
+// clients cleanly through ReadFromUDPAddrPort / WriteToUDPAddrPort.
+func TestUDPAssociate_FixedBindPort_DualStackWildcard(t *testing.T) {
+	_, echoAddr := startUDPEchoServer(t)
+
+	l, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Skipf("dual-stack tcp listen unavailable: %v", err)
+	}
+	defer l.Close()
+
+	probe, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv6unspecified, Port: 0})
+	if err != nil {
+		t.Skipf("dual-stack udp listen unavailable: %v", err)
+	}
+	fixedPort := probe.LocalAddr().(*net.UDPAddr).Port
+	_ = probe.Close()
+
+	serv, err := New(&Config{BindPort: fixedPort, Logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	go func() { _ = serv.Serve(l) }()
+
+	clientUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen client udp: %v", err)
+	}
+	defer clientUDP.Close()
+	clientPort := uint16(clientUDP.LocalAddr().(*net.UDPAddr).Port)
+
+	port := l.Addr().(*net.TCPAddr).Port
+	tcpConn, relayAddr := doUDPAssociate(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), "", "", clientPort)
+	defer tcpConn.Close()
+
+	if _, err := clientUDP.WriteToUDP(makeSOCKS5UDPPacket(echoAddr, []byte("dualstack")), relayAddr); err != nil {
+		t.Fatalf("write udp: %v", err)
+	}
+	resp := make([]byte, 1024)
+	_ = clientUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := clientUDP.ReadFromUDP(resp)
+	if err != nil {
+		t.Fatalf("read udp resp on dual-stack wildcard relay: %v", err)
+	}
+	if _, payload, err := parseUDPPacket(resp[:n]); err != nil || string(payload) != "dualstack" {
+		t.Fatalf("unexpected payload %q err=%v", payload, err)
+	}
+}
+
+func TestUDPAssociate_FixedBindPort_MultipleUnboundSessionsSameIP(t *testing.T) {
+	_, echoAddr := startUDPEchoServer(t)
+
+	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("probe udp port: %v", err)
+	}
+	fixedPort := probe.LocalAddr().(*net.UDPAddr).Port
+	_ = probe.Close()
+
+	serv, err := New(&Config{BindPort: fixedPort, Logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer l.Close()
+	go func() { _ = serv.Serve(l) }()
+
+	// Two sessions from the same IP, both with DST.PORT = 0 (unbound).
+	tcp1, relay1 := doUDPAssociate(t, l.Addr().String(), "", "", 0)
+	defer tcp1.Close()
+	tcp2, relay2 := doUDPAssociate(t, l.Addr().String(), "", "", 0)
+	defer tcp2.Close()
+
+	c1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen c1: %v", err)
+	}
+	defer c1.Close()
+	c2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen c2: %v", err)
+	}
+	defer c2.Close()
+
+	for _, tc := range []struct {
+		c     *net.UDPConn
+		relay *net.UDPAddr
+		msg   string
+	}{
+		{c1, relay1, "from-c1"},
+		{c2, relay2, "from-c2"},
+		{c1, relay1, "from-c1-again"},
+		{c2, relay2, "from-c2-again"},
+	} {
+		if _, err := tc.c.WriteToUDP(makeSOCKS5UDPPacket(echoAddr, []byte(tc.msg)), tc.relay); err != nil {
+			t.Fatalf("write %s: %v", tc.msg, err)
+		}
+		resp := make([]byte, 512)
+		_ = tc.c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := tc.c.ReadFromUDP(resp)
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.msg, err)
+		}
+		if _, payload, err := parseUDPPacket(resp[:n]); err != nil || string(payload) != tc.msg {
+			t.Fatalf("unexpected payload %q want %q err=%v", payload, tc.msg, err)
+		}
+	}
+}
+
+func TestUDPSession_TargetLRUEvictionAndExpiry(t *testing.T) {
+	serv, _ := New(&Config{
+		UDPTimeout: 50 * time.Millisecond,
+		Logger:     log.New(io.Discard, "", 0),
+	})
+	u := newUDPSession(serv, t.Context(), &Request{}, netip.MustParseAddr("127.0.0.1"), 12345, nil)
+
+	base := time.Now()
+	makeTarget := func(i int) netip.AddrPort {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, byte(i >> 8), byte(i & 0xff)}), uint16(1000+(i%50000)))
+	}
+
+	u.mu.Lock()
+	for i := range maxUDPTargetsPerSession {
+		u.touchOrInsertTargetLocked(makeTarget(i), base.Add(time.Duration(i)*time.Microsecond))
+	}
+	if len(u.targets) != maxUDPTargetsPerSession {
+		t.Fatalf("expected %d targets, got %d", maxUDPTargetsPerSession, len(u.targets))
+	}
+
+	// Touch target 0 so it moves to the MRU head; target 1 becomes the LRU tail.
+	t0 := makeTarget(0)
+	t1 := makeTarget(1)
+	u.touchOrInsertTargetLocked(t0, base.Add(2*time.Millisecond))
+
+	// Insert one more non-expired target -> target 1 must be evicted, target 0 preserved.
+	tNew := makeTarget(maxUDPTargetsPerSession + 1)
+	u.touchOrInsertTargetLocked(tNew, base.Add(3*time.Millisecond))
+	if len(u.targets) != maxUDPTargetsPerSession {
+		t.Fatalf("expected cap %d, got %d", maxUDPTargetsPerSession, len(u.targets))
+	}
+	if _, ok := u.targets[t0]; !ok {
+		t.Fatal("expected recently touched target 0 to remain")
+	}
+	if _, ok := u.targets[t1]; ok {
+		t.Fatal("expected LRU target 1 to be evicted")
+	}
+	if _, ok := u.targets[tNew]; !ok {
+		t.Fatal("expected new target to be present")
+	}
+
+	// Advance time past UDPTimeout -> all old entries should expire on next insert.
+	tFresh := makeTarget(maxUDPTargetsPerSession + 2)
+	u.touchOrInsertTargetLocked(tFresh, base.Add(200*time.Millisecond))
+	if len(u.targets) != 1 {
+		t.Fatalf("expected expired targets to be purged leaving 1 entry, got %d", len(u.targets))
+	}
+	if _, ok := u.targets[tFresh]; !ok {
+		t.Fatal("expected fresh target to remain")
+	}
+	u.mu.Unlock()
+}
+
+func TestUDPAssociate_PipelinedBytesTerminateImmediately(t *testing.T) {
+	serv, err := New(&Config{Logger: log.New(io.Discard, "", 0)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer l.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		conn, acceptErr := l.Accept()
+		if acceptErr != nil {
+			done <- acceptErr
+			return
+		}
+		done <- serv.ServeConn(conn)
+	}()
+
+	tcpConn, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer tcpConn.Close()
+
+	// Pipeline auth + UDP ASSOCIATE + unexpected extra byte in one write.
+	var buf bytes.Buffer
+	buf.Write([]byte{socks5Version, 1, AuthMethodNoAuth})
+	buf.Write([]byte{socks5Version, CommandAssociate, 0, AddressIPv4, 0, 0, 0, 0, 0, 0})
+	buf.WriteByte('X') // unexpected payload on TCP control conn
+	if _, err := tcpConn.Write(buf.Bytes()); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected clean association teardown on pipelined extra byte, got: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("UDP ASSOCIATE did not terminate when unexpected bytes were pipelined")
 	}
 }

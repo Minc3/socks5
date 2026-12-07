@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 )
 
 /*********************************
@@ -69,6 +70,32 @@ var (
 	ErrNoSupportedAuth = errors.New("no supported authentication mechanism")
 )
 
+var (
+	authReplyNoAuth       = [2]byte{socks5Version, AuthMethodNoAuth}
+	authReplyUserPass     = [2]byte{socks5Version, AuthMethodUserPass}
+	authReplyNoAcceptable = [2]byte{socks5Version, AuthMethodNoAcceptable}
+	userPassReplySuccess  = [2]byte{AuthUserPassVersion, AuthUserPassStatusSuccess}
+	userPassReplyFailure  = [2]byte{AuthUserPassVersion, AuthUserPassStatusFailure}
+)
+
+// handshakeScratchPool pools small fixed buffers used during SOCKS5 handshake
+// parsing and reply formatting to avoid per-connection heap allocations.
+// Size 516 accommodates RFC 1929 max user (255) + pass (255) + header bytes,
+// as well as max SOCKS5 request/reply frames (262 bytes).
+var handshakeScratchPool = sync.Pool{
+	New: func() any {
+		return new([516]byte)
+	},
+}
+
+func getHandshakeScratch() *[516]byte {
+	return handshakeScratchPool.Get().(*[516]byte)
+}
+
+func putHandshakeScratch(buf *[516]byte) {
+	handshakeScratchPool.Put(buf)
+}
+
 // AuthContext encapsulates authentication state provided during negotiation.
 type AuthContext struct {
 	// Provided auth method
@@ -95,7 +122,7 @@ func (a NoAuthAuthenticator) GetCode() uint8 {
 
 // Authenticate replies with AuthMethodNoAuth and returns an AuthContext.
 func (a NoAuthAuthenticator) Authenticate(reader io.Reader, writer io.Writer) (*AuthContext, error) {
-	_, err := writer.Write([]byte{socks5Version, AuthMethodNoAuth})
+	_, err := writer.Write(authReplyNoAuth[:])
 	return &AuthContext{Method: AuthMethodNoAuth}, err
 }
 
@@ -112,12 +139,18 @@ func (a UserPassAuthenticator) GetCode() uint8 {
 // Authenticate performs RFC 1929 username/password negotiation.
 func (a UserPassAuthenticator) Authenticate(reader io.Reader, writer io.Writer) (*AuthContext, error) {
 	// Tell the client to use user/pass auth
-	if _, err := writer.Write([]byte{socks5Version, AuthMethodUserPass}); err != nil {
+	if _, err := writer.Write(authReplyUserPass[:]); err != nil {
 		return nil, err
 	}
 
+	scratch := getHandshakeScratch()
+	defer func() {
+		clear(scratch[:])
+		putHandshakeScratch(scratch)
+	}()
+
 	// Get the version and username length
-	header := []byte{0, 0}
+	header := scratch[:2]
 	if _, err := io.ReadFull(reader, header); err != nil {
 		return nil, err
 	}
@@ -129,7 +162,7 @@ func (a UserPassAuthenticator) Authenticate(reader io.Reader, writer io.Writer) 
 
 	// Get the user name
 	userLen := int(header[1])
-	user := make([]byte, userLen)
+	user := scratch[2 : 2+userLen]
 	if _, err := io.ReadFull(reader, user); err != nil {
 		return nil, err
 	}
@@ -141,19 +174,20 @@ func (a UserPassAuthenticator) Authenticate(reader io.Reader, writer io.Writer) 
 
 	// Get the password
 	passLen := int(header[0])
-	pass := make([]byte, passLen)
+	pass := scratch[2+userLen : 2+userLen+passLen]
 	if _, err := io.ReadFull(reader, pass); err != nil {
 		return nil, err
 	}
-	defer clear(pass)
+
+	userStr := string(user)
 
 	// Verify the password (fail closed if Credentials store is nil)
-	if a.Credentials != nil && a.Credentials.Valid(string(user), string(pass)) {
-		if _, err := writer.Write([]byte{AuthUserPassVersion, AuthUserPassStatusSuccess}); err != nil {
+	if a.Credentials != nil && a.Credentials.Valid(userStr, string(pass)) {
+		if _, err := writer.Write(userPassReplySuccess[:]); err != nil {
 			return nil, err
 		}
 	} else {
-		if _, err := writer.Write([]byte{AuthUserPassVersion, AuthUserPassStatusFailure}); err != nil {
+		if _, err := writer.Write(userPassReplyFailure[:]); err != nil {
 			return nil, err
 		}
 		return nil, ErrUserAuthFailed
@@ -162,7 +196,7 @@ func (a UserPassAuthenticator) Authenticate(reader io.Reader, writer io.Writer) 
 	// Done
 	return &AuthContext{
 		Method:  AuthMethodUserPass,
-		Payload: map[string]string{"Username": string(user)},
+		Payload: map[string]string{"Username": userStr},
 	}, nil
 }
 
@@ -170,32 +204,50 @@ func (a UserPassAuthenticator) Authenticate(reader io.Reader, writer io.Writer) 
 // It selects the first method from the server's configured preference order
 // that the client offered, preventing client-driven auth downgrade.
 func (s *Server) authenticate(conn io.Writer, bufConn io.Reader) (*AuthContext, error) {
+	scratch := getHandshakeScratch()
+
 	// Get the methods offered by the client
-	methods, err := readMethods(bufConn)
+	methods, err := readMethodsInto(bufConn, scratch)
 	if err != nil {
+		putHandshakeScratch(scratch)
 		return nil, fmt.Errorf("failed to get auth methods: %w", err)
 	}
 
-	// Track which methods the client offered
-	var offered [256]bool
+	// Track which methods the client offered using a 256-bit bitset
+	var offered [4]uint64
 	for _, method := range methods {
-		offered[method] = true
+		offered[method>>6] |= 1 << (method & 63)
 	}
 
 	// Select a usable method according to the server's preference order
+	var selected Authenticator
 	if s.config != nil {
 		for _, cator := range s.config.AuthMethods {
-			if cator != nil && offered[cator.GetCode()] {
-				return cator.Authenticate(bufConn, conn)
+			if cator != nil {
+				code := cator.GetCode()
+				if offered[code>>6]&(1<<(code&63)) != 0 {
+					selected = cator
+					break
+				}
 			}
 		}
 	}
 
 	// Fallback to map lookup if Server was constructed without config.AuthMethods populated
-	for _, method := range methods {
-		if cator, found := s.authMethods[method]; found {
-			return cator.Authenticate(bufConn, conn)
+	if selected == nil && (s.config == nil || len(s.config.AuthMethods) == 0) {
+		for _, method := range methods {
+			if cator, found := s.authMethods[method]; found {
+				selected = cator
+				break
+			}
 		}
+	}
+
+	// Return scratch before calling Authenticator.Authenticate (which may also borrow one).
+	putHandshakeScratch(scratch)
+
+	if selected != nil {
+		return selected.Authenticate(bufConn, conn)
 	}
 
 	// No usable method found
@@ -204,21 +256,20 @@ func (s *Server) authenticate(conn io.Writer, bufConn io.Reader) (*AuthContext, 
 
 // noAcceptableAuth handles when we have no eligible authentication mechanism.
 func noAcceptableAuth(conn io.Writer) error {
-	if _, err := conn.Write([]byte{socks5Version, AuthMethodNoAcceptable}); err != nil {
+	if _, err := conn.Write(authReplyNoAcceptable[:]); err != nil {
 		return err
 	}
 	return ErrNoSupportedAuth
 }
 
-// readMethods reads the number of auth methods and the method bytes.
-func readMethods(r io.Reader) ([]byte, error) {
-	header := []byte{0}
-	if _, err := io.ReadFull(r, header); err != nil {
+// readMethodsInto reads the number of auth methods and the method bytes into scratch.
+func readMethodsInto(r io.Reader, scratch *[516]byte) ([]byte, error) {
+	if _, err := io.ReadFull(r, scratch[:1]); err != nil {
 		return nil, err
 	}
 
-	numMethods := int(header[0])
-	methods := make([]byte, numMethods)
+	numMethods := int(scratch[0])
+	methods := scratch[1 : 1+numMethods]
 	if _, err := io.ReadFull(r, methods); err != nil {
 		return nil, err
 	}

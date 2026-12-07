@@ -10,7 +10,9 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -28,7 +30,28 @@ const (
 	// DefaultUDPTimeout is the default idle expiration for UDP association
 	// target mappings.
 	DefaultUDPTimeout = 60 * time.Second
+
+	// handshakeBufSize is the pooled bufio.Reader buffer size used during the
+	// SOCKS5 handshake before handing the raw net.Conn to the proxy loop.
+	handshakeBufSize = 1024
 )
+
+var bufioReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, handshakeBufSize)
+	},
+}
+
+func getBufioReader(r io.Reader) *bufio.Reader {
+	br := bufioReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func putBufioReader(br *bufio.Reader) {
+	br.Reset(nil)
+	bufioReaderPool.Put(br)
+}
 
 // ErrorLogger is an error handler interface compatible with the standard library log.Logger.
 type ErrorLogger interface {
@@ -119,8 +142,9 @@ type Config struct {
 // Server is responsible for accepting connections and handling
 // the details of the SOCKS5 protocol.
 type Server struct {
-	config      *Config
-	authMethods map[uint8]Authenticator
+	config        *Config
+	authMethods   map[uint8]Authenticator
+	defaultDialer net.Dialer
 
 	// udpRelays holds the reference-counted shared relays for a fixed
 	// BindPort, keyed by relayKey(listen IP) so connections arriving on
@@ -142,6 +166,9 @@ func New(conf *Config) (*Server, error) {
 	}
 
 	if len(c.BindIP) > 0 {
+		if c.BindIP.To4() == nil && c.BindIP.To16() == nil {
+			return nil, fmt.Errorf("invalid BindIP: %v", c.BindIP)
+		}
 		c.BindIP = append(net.IP(nil), c.BindIP...)
 	}
 
@@ -177,6 +204,9 @@ func New(conf *Config) (*Server, error) {
 	for _, a := range c.AuthMethods {
 		if a == nil {
 			return nil, errors.New("nil Authenticator in Config.AuthMethods")
+		}
+		if a.GetCode() == AuthMethodNoAcceptable {
+			return nil, errors.New("invalid Authenticator code 0xff (AuthMethodNoAcceptable)")
 		}
 		authMethods[a.GetCode()] = a
 	}
@@ -232,6 +262,20 @@ func (s *Server) udpTimeout() time.Duration {
 	return s.config.UDPTimeout
 }
 
+func (s *Server) resolver() NameResolver {
+	if s.config != nil && s.config.Resolver != nil {
+		return s.config.Resolver
+	}
+	return DNSResolver{}
+}
+
+func (s *Server) rules() RuleSet {
+	if s.config != nil && s.config.Rules != nil {
+		return s.config.Rules
+	}
+	return PermitAll()
+}
+
 func (s *Server) withDialTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -242,10 +286,60 @@ func (s *Server) withDialTimeout(ctx context.Context) (context.Context, context.
 	return ctx, func() {}
 }
 
+// sanitizeLogOutput escapes ASCII control characters (including CR, LF, and ESC)
+// so untrusted data embedded in error messages cannot forge log lines or inject
+// terminal escape sequences. It performs zero allocations when s is clean.
+func sanitizeLogOutput(s string) string {
+	first := -1
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	b.WriteString(s[:first])
+	for i := first; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\r':
+			b.WriteString(`\r`)
+		case c == '\n':
+			b.WriteString(`\n`)
+		case c == '\t':
+			b.WriteString(`\t`)
+		case c < 0x20 || c == 0x7f:
+			const hex = "0123456789abcdef"
+			b.WriteString(`\x`)
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&0x0f])
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
 func (s *Server) logf(format string, args ...any) {
 	if s.config != nil && s.config.Logger != nil {
-		s.config.Logger.Printf(format, args...)
+		msg := fmt.Sprintf(format, args...)
+		s.config.Logger.Printf("%s", sanitizeLogOutput(msg))
 	}
+}
+
+// sendReply writes a SOCKS5 reply while enforcing HandshakeTimeout as a write
+// deadline so a stalled peer cannot block the goroutine indefinitely after the
+// initial handshake deadline has been cleared.
+func (s *Server) sendReply(conn net.Conn, resp uint8, addr *AddrSpec) error {
+	if timeout := s.handshakeTimeout(); timeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+		defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+	}
+	return sendReply(conn, resp, addr)
 }
 
 // ListenAndServe creates a listener on network/addr and serves SOCKS5 connections.
@@ -265,7 +359,7 @@ func (s *Server) Serve(l net.Listener) error {
 	// port is reserved and bind errors surface here. Non-IP listeners (e.g.
 	// unix sockets) skip this rather than expose the port on all interfaces;
 	// relays are then opened on each connection's local IP as needed.
-	if s.config.BindPort > 0 {
+	if s.config != nil && s.config.BindPort > 0 {
 		listenIP := addrIPFromNetAddr(l.Addr())
 		listenZone := addrZoneFromNetAddr(l.Addr())
 		if len(listenIP) > 0 {
@@ -279,11 +373,23 @@ func (s *Server) Serve(l net.Listener) error {
 		}
 	}
 
+	var acceptDelay time.Duration
 	for {
 		conn, err := l.Accept()
 		if err != nil {
+			if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+				if acceptDelay == 0 {
+					acceptDelay = 5 * time.Millisecond
+				} else {
+					acceptDelay = min(acceptDelay*2, time.Second)
+				}
+				s.logf("socks: Accept error: %v; retrying in %v", err, acceptDelay)
+				time.Sleep(acceptDelay)
+				continue
+			}
 			return err
 		}
+		acceptDelay = 0
 		go func() {
 			_ = s.ServeConn(conn)
 		}()
@@ -293,7 +399,12 @@ func (s *Server) Serve(l net.Listener) error {
 // ServeConn serves a single SOCKS5 client connection.
 func (s *Server) ServeConn(conn net.Conn) error {
 	defer conn.Close()
-	bufConn := bufio.NewReader(conn)
+	bufConn := getBufioReader(conn)
+	defer func() {
+		if bufConn != nil {
+			putBufioReader(bufConn)
+		}
+	}()
 
 	// Protect against slowloris / stalled handshakes with read and write deadlines.
 	if timeout := s.handshakeTimeout(); timeout > 0 {
@@ -301,15 +412,15 @@ func (s *Server) ServeConn(conn net.Conn) error {
 	}
 
 	// Read the version byte
-	version := []byte{0}
-	if _, err := io.ReadFull(bufConn, version); err != nil {
+	version, err := bufConn.ReadByte()
+	if err != nil {
 		s.logf("socks: Failed to get version byte: %v", err)
 		return err
 	}
 
 	// Ensure we are compatible
-	if version[0] != socks5Version {
-		err := fmt.Errorf("unsupported SOCKS version: %d", version[0])
+	if version != socks5Version {
+		err := fmt.Errorf("unsupported SOCKS version: %d", version)
 		s.logf("socks: %v", err)
 		return err
 	}
@@ -332,6 +443,20 @@ func (s *Server) ServeConn(conn net.Conn) error {
 		return fmt.Errorf("failed to read destination address: %w", err)
 	}
 
+	// Extract any already-buffered pipelined bytes and return the bufio.Reader
+	// to the pool immediately so long-lived TCP/UDP connections do not retain
+	// a bufio buffer and TCP CONNECT can use zero-copy splice(2) on raw conn.
+	if n := bufConn.Buffered(); n > 0 {
+		buffered := make([]byte, n)
+		if _, readErr := io.ReadFull(bufConn, buffered); readErr != nil {
+			return fmt.Errorf("failed to drain buffered bytes: %w", readErr)
+		}
+		request.buffered = buffered
+	}
+	putBufioReader(bufConn)
+	bufConn = nil
+	request.bufConn = conn
+
 	// Clear handshake deadline before proxying long-lived traffic.
 	if s.handshakeTimeout() > 0 {
 		_ = conn.SetDeadline(time.Time{})
@@ -341,11 +466,12 @@ func (s *Server) ServeConn(conn net.Conn) error {
 	if client, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
 		request.RemoteAddr = &AddrSpec{IP: client.IP, Port: client.Port}
 	} else if conn.RemoteAddr() != nil {
-		if host, portStr, splitErr := net.SplitHostPort(conn.RemoteAddr().String()); splitErr == nil {
-			if ip := net.ParseIP(host); ip != nil {
-				port, _ := strconv.Atoi(portStr)
-				request.RemoteAddr = &AddrSpec{IP: ip, Port: port}
+		if ip := addrIPFromNetAddr(conn.RemoteAddr()); len(ip) > 0 {
+			var port int
+			if _, portStr, splitErr := net.SplitHostPort(conn.RemoteAddr().String()); splitErr == nil {
+				port, _ = strconv.Atoi(portStr)
 			}
+			request.RemoteAddr = &AddrSpec{IP: ip, Port: port}
 		}
 	}
 

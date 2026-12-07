@@ -76,6 +76,7 @@ The server is configured through environment variables:
 | `SOCKS5_PASSWORD` | `PROXY_PASS` | Password |
 | `SOCKS5_BIND_IP` | | IP advertised to clients in `UDP ASSOCIATE` replies |
 | `SOCKS5_BIND_PORT` | | Fixed UDP relay port for `UDP ASSOCIATE` |
+| `SOCKS5_DENY_PRIVATE_IPS` | | Set to `true`/`1` to block loopback, private, and link-local destinations (SSRF protection) |
 
 The `PROXY_*` names match the [`cooolin/socks5`](https://hub.docker.com/r/cooolin/socks5) image, so its `docker run` / compose configuration works unchanged. When both a `SOCKS5_*` name and its alias are set, the `SOCKS5_*` name wins. To use `UDP ASSOCIATE` through Docker port mapping, set `SOCKS5_BIND_PORT` to a fixed port, publish it with `-p <port>:<port>/udp`, and set `SOCKS5_BIND_IP` to an address clients can reach.
 

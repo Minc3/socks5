@@ -359,6 +359,165 @@ func TestRequest_UnsupportedCommandSkipsDNS(t *testing.T) {
 	}
 }
 
+func TestRequest_BindAndDisabledAssociateSkipDNS(t *testing.T) {
+	t.Run("BIND skips DNS", func(t *testing.T) {
+		res := &failIfCalledResolver{}
+		s, _ := New(&Config{
+			Resolver: res,
+			Logger:   log.New(io.Discard, "", 0),
+		})
+		resp := &MockConn{}
+		req := &Request{
+			Version:  socks5Version,
+			Command:  CommandBind,
+			DestAddr: &AddrSpec{FQDN: "internal.oracle.local", Port: 80},
+		}
+		if err := s.handleRequest(req, resp); err != nil {
+			t.Fatalf("unexpected error for bind: %v", err)
+		}
+		if res.called {
+			t.Fatal("SECURITY FAILURE: DNS resolver was called for unsupported BIND command")
+		}
+	})
+
+	t.Run("disabled UDP ASSOCIATE skips DNS", func(t *testing.T) {
+		res := &failIfCalledResolver{}
+		s, _ := New(&Config{
+			Resolver: res,
+			Rules:    &PermitCommand{EnableConnect: true, EnableAssociate: false},
+			Logger:   log.New(io.Discard, "", 0),
+		})
+		resp := &MockConn{}
+		req := &Request{
+			Version:  socks5Version,
+			Command:  CommandAssociate,
+			DestAddr: &AddrSpec{FQDN: "internal.oracle.local", Port: 5353},
+		}
+		if err := s.handleRequest(req, resp); err == nil {
+			t.Fatal("expected rule failure for disabled UDP ASSOCIATE")
+		}
+		if res.called {
+			t.Fatal("SECURITY FAILURE: DNS resolver was called for disallowed UDP ASSOCIATE command")
+		}
+	})
+}
+
+func TestRequest_ConnectRewrittenFQDNUsesConfiguredResolverAndRules(t *testing.T) {
+	// 1) Rewriter returning FQDN-only private destination must be resolved via
+	//    Config.Resolver and blocked by DenyPrivateIPs.
+	res := &recordingResolver{ip: net.IPv4(169, 254, 169, 254)}
+	dialed := false
+	s, err := New(&Config{
+		Resolver: res,
+		Rewriter: fqdnRewriter{to: &AddrSpec{FQDN: "metadata.internal", Port: 80}},
+		Rules:    DenyPrivateIPs(PermitAll()),
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialed = true
+			return nil, errors.New("should not dial")
+		},
+		Logger: log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	resp := &MockConn{}
+	req := &Request{
+		Version:  socks5Version,
+		Command:  CommandConnect,
+		DestAddr: &AddrSpec{IP: net.ParseIP("93.184.216.34"), Port: 80},
+		bufConn:  bytes.NewBuffer(nil),
+	}
+	if err := s.handleRequest(req, resp); err == nil || !strings.Contains(err.Error(), "blocked by rules") {
+		t.Fatalf("expected DenyPrivateIPs block for rewritten FQDN, got: %v", err)
+	}
+	if dialed {
+		t.Fatal("SECURITY FAILURE: Dial was invoked for rewritten FQDN resolving to private metadata IP")
+	}
+	if len(res.names) != 1 || res.names[0] != "metadata.internal" {
+		t.Fatalf("expected configured resolver to resolve rewritten FQDN, got %v", res.names)
+	}
+
+	// 2) Rewriter returning FQDN-only public destination must resolve via
+	//    Config.Resolver and dial the resolved IP (not the raw FQDN).
+	res2 := &recordingResolver{ip: net.ParseIP("93.184.216.34")}
+	var dialedAddr string
+	s2, err := New(&Config{
+		Resolver: res2,
+		Rewriter: fqdnRewriter{to: &AddrSpec{FQDN: "public.example", Port: 443}},
+		Rules:    DenyPrivateIPs(PermitAll()),
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialedAddr = addr
+			return nil, errors.New("dial stopped in test")
+		},
+		Logger: log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	resp2 := &MockConn{}
+	req2 := &Request{
+		Version:  socks5Version,
+		Command:  CommandConnect,
+		DestAddr: &AddrSpec{IP: net.ParseIP("1.1.1.1"), Port: 80},
+		bufConn:  bytes.NewBuffer(nil),
+	}
+	_ = s2.handleRequest(req2, resp2)
+	if dialedAddr != "93.184.216.34:443" {
+		t.Fatalf("expected Dial to receive resolved IP 93.184.216.34:443, got %q", dialedAddr)
+	}
+}
+
+func TestRequest_CustomNoOpResolverCalledOnce(t *testing.T) {
+	res := &recordingResolver{ip: nil}
+	var dialedAddr string
+	s, _ := New(&Config{
+		Resolver: res,
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialedAddr = addr
+			return nil, errors.New("stop")
+		},
+		Logger: log.New(io.Discard, "", 0),
+	})
+	req := &Request{
+		Version:  socks5Version,
+		Command:  CommandConnect,
+		DestAddr: &AddrSpec{FQDN: "upstream.example", Port: 443},
+		bufConn:  bytes.NewBuffer(nil),
+	}
+	_ = s.handleRequest(req, &MockConn{})
+	if len(res.names) != 1 {
+		t.Fatalf("expected resolver to be called once, got %d calls: %v", len(res.names), res.names)
+	}
+	if dialedAddr != "upstream.example:443" {
+		t.Fatalf("expected Dial to receive FQDN when no-op resolver returns nil IP, got %q", dialedAddr)
+	}
+}
+
+func TestRequest_ConnectInvalidPortRejected(t *testing.T) {
+	dialed := false
+	s, _ := New(&Config{
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialed = true
+			return nil, errors.New("should not dial")
+		},
+		Logger: log.New(io.Discard, "", 0),
+	})
+	req := &Request{
+		Version:  socks5Version,
+		Command:  CommandConnect,
+		DestAddr: &AddrSpec{IP: net.IPv4(127, 0, 0, 1), Port: 0},
+		bufConn:  bytes.NewBuffer(nil),
+	}
+	resp := &MockConn{}
+	if err := s.handleRequest(req, resp); err == nil {
+		t.Fatal("expected error for port 0 CONNECT")
+	}
+	if dialed {
+		t.Fatal("Dial should not be called for port 0")
+	}
+}
+
 func FuzzNewRequest(f *testing.F) {
 	f.Add([]byte{5, 1, 0, 1, 127, 0, 0, 1, 0, 80})
 	f.Add([]byte{5, 1, 0, 3, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0, 80})

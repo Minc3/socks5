@@ -138,6 +138,9 @@ type Request struct {
 	// AddrSpec of the actual destination (might be affected by rewrite)
 	realDestAddr *AddrSpec
 	bufConn      io.Reader
+	// buffered holds any pipelined bytes drained from the handshake bufio.Reader
+	// so the raw net.Conn can be proxied directly with zero-copy splice(2).
+	buffered []byte
 	// associateHandshake distinguishes the initial UDP ASSOCIATE TCP control
 	// request from per-datagram UDP target authorization requests.
 	associateHandshake bool
@@ -164,10 +167,21 @@ func (r *Request) IsAssociateHandshake() bool {
 	return r != nil && r.Command == CommandAssociate && r.associateHandshake
 }
 
+// requestAlloc groups Request, its DestAddr, and an inline IP backing array
+// into a single heap allocation per parsed SOCKS5 request.
+type requestAlloc struct {
+	req  Request
+	dest AddrSpec
+	ip   [16]byte
+}
+
 // NewRequest parses a new SOCKS5 Request from the reader.
 func NewRequest(bufConn io.Reader) (*Request, error) {
-	// Read the version, command, and reserved bytes
-	header := []byte{0, 0, 0}
+	scratch := getHandshakeScratch()
+	defer putHandshakeScratch(scratch)
+
+	// Read the version, command, reserved, and address-type bytes together (4 bytes)
+	header := scratch[:4]
 	if _, err := io.ReadFull(bufConn, header); err != nil {
 		return nil, fmt.Errorf("failed to get command version: %w", err)
 	}
@@ -182,20 +196,22 @@ func NewRequest(bufConn io.Reader) (*Request, error) {
 		return nil, fmt.Errorf("invalid reserved byte: %d", header[2])
 	}
 
-	// Read in the destination address
-	dest, err := readAddrSpec(bufConn)
-	if err != nil {
+	cmd := header[1]
+	addrType := header[3]
+
+	alloc := &requestAlloc{}
+	if err := readAddrSpecBody(bufConn, addrType, scratch, &alloc.dest, &alloc.ip); err != nil {
 		return nil, err
 	}
 
-	request := &Request{
+	alloc.req = Request{
 		Version:  socks5Version,
-		Command:  header[1],
-		DestAddr: dest,
+		Command:  cmd,
+		DestAddr: &alloc.dest,
 		bufConn:  bufConn,
 	}
 
-	return request, nil
+	return &alloc.req, nil
 }
 
 // handleRequest processes an authenticated SOCKS5 request.
@@ -204,22 +220,32 @@ func (s *Server) handleRequest(req *Request, conn net.Conn) error {
 	switch req.Command {
 	case CommandConnect, CommandBind, CommandAssociate:
 	default:
-		if err := sendReply(conn, ReplyCommandNotSupported, nil); err != nil {
+		if err := s.sendReply(conn, ReplyCommandNotSupported, nil); err != nil {
 			return fmt.Errorf("failed to send reply: %w", err)
 		}
 		return fmt.Errorf("unsupported command: %d", req.Command)
 	}
 
+	if req.DestAddr == nil {
+		if err := s.sendReply(conn, ReplyServerFailure, nil); err != nil {
+			return fmt.Errorf("failed to send reply: %w", err)
+		}
+		return errors.New("missing destination address")
+	}
+
 	ctx := context.Background()
 
-	// Resolve the address if we have an FQDN
+	// Resolve the destination FQDN only for CONNECT here.
+	// BIND is currently unsupported and UDP ASSOCIATE defers any FQDN
+	// resolution until after Rules.Allow succeeds, avoiding DNS oracles for
+	// unsupported or disallowed commands.
 	dest := req.DestAddr
-	if dest.FQDN != "" {
+	if req.Command == CommandConnect && dest.FQDN != "" {
 		resolveCtx, cancel := s.withDialTimeout(ctx)
-		_ctx, addr, err := s.config.Resolver.Resolve(resolveCtx, dest.FQDN)
+		_ctx, addr, err := s.resolver().Resolve(resolveCtx, dest.FQDN)
 		cancel()
 		if err != nil {
-			if replyErr := sendReply(conn, ReplyHostUnreachable, nil); replyErr != nil {
+			if replyErr := s.sendReply(conn, ReplyHostUnreachable, nil); replyErr != nil {
 				return fmt.Errorf("failed to send reply: %w", replyErr)
 			}
 			return fmt.Errorf("failed to resolve destination %q: %w", dest.FQDN, err)
@@ -240,14 +266,37 @@ func (s *Server) handleRequest(req *Request, conn net.Conn) error {
 
 	// Apply any address rewrites
 	req.realDestAddr = req.DestAddr
-	if s.config.Rewriter != nil {
-		_ctx, rewritten := s.config.Rewriter.Rewrite(ctx, req)
+	var rewritten *AddrSpec
+	if s.config != nil && s.config.Rewriter != nil {
+		var _ctx context.Context
+		_ctx, rewritten = s.config.Rewriter.Rewrite(ctx, req)
 		if _ctx != nil {
 			ctx = _ctx
 		}
 		if rewritten != nil {
 			req.realDestAddr = rewritten
 		}
+	}
+
+	// Resolve an FQDN-only rewritten CONNECT destination with the configured
+	// Resolver before evaluating Rules, so RuleSets see the IP actually dialed
+	// and Config.Resolver is never bypassed.
+	if req.Command == CommandConnect && rewritten != nil && len(rewritten.IP) == 0 && rewritten.FQDN != "" {
+		resolveCtx, cancel := s.withDialTimeout(ctx)
+		_ctx, addr, err := s.resolver().Resolve(resolveCtx, rewritten.FQDN)
+		cancel()
+		if err != nil {
+			if replyErr := s.sendReply(conn, ReplyHostUnreachable, nil); replyErr != nil {
+				return fmt.Errorf("failed to send reply: %w", replyErr)
+			}
+			return fmt.Errorf("failed to resolve rewritten destination %q: %w", rewritten.FQDN, err)
+		}
+		if _ctx != nil {
+			ctx = context.WithoutCancel(_ctx)
+		}
+		resolved := *rewritten
+		resolved.IP = addr
+		req.realDestAddr = &resolved
 	}
 
 	// Switch on the command
@@ -259,7 +308,7 @@ func (s *Server) handleRequest(req *Request, conn net.Conn) error {
 	case CommandAssociate:
 		return s.handleAssociate(ctx, conn, req)
 	default:
-		if err := sendReply(conn, ReplyCommandNotSupported, nil); err != nil {
+		if err := s.sendReply(conn, ReplyCommandNotSupported, nil); err != nil {
 			return fmt.Errorf("failed to send reply: %w", err)
 		}
 		return fmt.Errorf("unsupported command: %d", req.Command)
@@ -269,9 +318,9 @@ func (s *Server) handleRequest(req *Request, conn net.Conn) error {
 // handleConnect handles a CONNECT command.
 func (s *Server) handleConnect(ctx context.Context, conn net.Conn, req *Request) error {
 	// Check if this is allowed
-	_ctx, ok := s.config.Rules.Allow(ctx, req)
+	_ctx, ok := s.rules().Allow(ctx, req)
 	if !ok {
-		if err := sendReply(conn, ReplyRuleFailure, nil); err != nil {
+		if err := s.sendReply(conn, ReplyRuleFailure, nil); err != nil {
 			return fmt.Errorf("failed to send reply: %w", err)
 		}
 		return fmt.Errorf("connect to %v blocked by rules", req.DestAddr)
@@ -280,18 +329,27 @@ func (s *Server) handleConnect(ctx context.Context, conn net.Conn, req *Request)
 		ctx = _ctx
 	}
 
+	realDest := req.RealDestAddr()
+	if realDest == nil || realDest.Port <= 0 || realDest.Port > 65535 {
+		if err := s.sendReply(conn, ReplyHostUnreachable, nil); err != nil {
+			return fmt.Errorf("failed to send reply: %w", err)
+		}
+		return fmt.Errorf("invalid destination address: %v", realDest)
+	}
+
 	// Attempt to connect with timeout
 	dialCtx, cancel := s.withDialTimeout(ctx)
-	dial := s.config.Dial
-	if dial == nil {
-		d := &net.Dialer{Timeout: s.dialTimeout()}
-		dial = d.DialContext
+	var dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	if s.config != nil && s.config.Dial != nil {
+		dial = s.config.Dial
+	} else {
+		dial = s.defaultDialer.DialContext
 	}
-	target, err := dial(dialCtx, "tcp", req.RealDestAddr().Address())
+	target, err := dial(dialCtx, "tcp", realDest.Address())
 	cancel()
 	if err != nil {
 		resp := dialErrorToReply(err)
-		if replyErr := sendReply(conn, resp, nil); replyErr != nil {
+		if replyErr := s.sendReply(conn, resp, nil); replyErr != nil {
 			return fmt.Errorf("failed to send reply: %w", replyErr)
 		}
 		return fmt.Errorf("connect to %v failed: %w", req.DestAddr, err)
@@ -299,13 +357,13 @@ func (s *Server) handleConnect(ctx context.Context, conn net.Conn, req *Request)
 	defer target.Close()
 
 	// Send success
-	if err := sendReply(conn, ReplySucceeded, &zeroBindAddr); err != nil {
+	if err := s.sendReply(conn, ReplySucceeded, &zeroBindAddr); err != nil {
 		return fmt.Errorf("failed to send reply: %w", err)
 	}
 
 	// Start proxying
 	errCh := make(chan error, 2)
-	go proxy(target, req.bufConn, errCh)
+	go proxyWithPrefix(target, req.bufConn, req.buffered, errCh)
 	go proxy(conn, target, errCh)
 
 	// Wait
@@ -345,16 +403,16 @@ func dialErrorToReply(err error) uint8 {
 // handleBind handles a BIND command.
 func (s *Server) handleBind(ctx context.Context, conn net.Conn, req *Request) error {
 	// Check if this is allowed
-	_, ok := s.config.Rules.Allow(ctx, req)
+	_, ok := s.rules().Allow(ctx, req)
 	if !ok {
-		if err := sendReply(conn, ReplyRuleFailure, nil); err != nil {
+		if err := s.sendReply(conn, ReplyRuleFailure, nil); err != nil {
 			return fmt.Errorf("failed to send reply: %w", err)
 		}
 		return fmt.Errorf("bind to %v blocked by rules", req.DestAddr)
 	}
 
 	// TODO: Support bind
-	if err := sendReply(conn, ReplyCommandNotSupported, nil); err != nil {
+	if err := s.sendReply(conn, ReplyCommandNotSupported, nil); err != nil {
 		return fmt.Errorf("failed to send reply: %w", err)
 	}
 	return nil
@@ -370,116 +428,126 @@ func (s *Server) handleBind(ctx context.Context, conn net.Conn, req *Request) er
     +------+----------+----------+
 ************************************/
 
-// readAddrSpec reads an AddrSpec consisting of an address type byte,
-// followed by the address and 2-byte big-endian port.
-func readAddrSpec(r io.Reader) (*AddrSpec, error) {
-	d := &AddrSpec{}
-
-	// Get the address type
-	addrType := []byte{0}
-	if _, err := io.ReadFull(r, addrType); err != nil {
-		return nil, err
-	}
-
-	// Handle on a per type basis
-	switch addrType[0] {
+// readAddrSpecBody reads the address and 2-byte big-endian port after ATYP has
+// already been read, writing into d and ipBuf using scratch for temporary reads.
+func readAddrSpecBody(r io.Reader, addrType uint8, scratch *[516]byte, d *AddrSpec, ipBuf *[16]byte) error {
+	switch addrType {
 	case AddressIPv4:
-		addr := make([]byte, 4)
-		if _, err := io.ReadFull(r, addr); err != nil {
-			return nil, err
+		// Read 4-byte IPv4 + 2-byte port in a single call
+		if _, err := io.ReadFull(r, scratch[:6]); err != nil {
+			return err
 		}
-		d.IP = net.IP(addr)
+		copy(ipBuf[:4], scratch[:4])
+		d.IP = ipBuf[:4]
+		d.Port = int(binary.BigEndian.Uint16(scratch[4:6]))
 
 	case AddressIPv6:
-		addr := make([]byte, 16)
-		if _, err := io.ReadFull(r, addr); err != nil {
-			return nil, err
+		// Read 16-byte IPv6 + 2-byte port in a single call
+		if _, err := io.ReadFull(r, scratch[:18]); err != nil {
+			return err
 		}
-		d.IP = net.IP(addr)
+		copy(ipBuf[:16], scratch[:16])
+		d.IP = ipBuf[:16]
+		d.Port = int(binary.BigEndian.Uint16(scratch[16:18]))
 
 	case AddressDomainName:
-		if _, err := io.ReadFull(r, addrType); err != nil {
-			return nil, err
+		if _, err := io.ReadFull(r, scratch[:1]); err != nil {
+			return err
 		}
-		addrLen := int(addrType[0])
+		addrLen := int(scratch[0])
 		if addrLen == 0 {
-			return nil, errors.New("empty domain name")
+			return errors.New("empty domain name")
 		}
-		fqdn := make([]byte, addrLen)
-		if _, err := io.ReadFull(r, fqdn); err != nil {
-			return nil, err
+		// Read domain + 2-byte port in a single call
+		if _, err := io.ReadFull(r, scratch[:addrLen+2]); err != nil {
+			return err
 		}
-		d.FQDN = string(fqdn)
+		d.FQDN = string(scratch[:addrLen])
+		d.Port = int(binary.BigEndian.Uint16(scratch[addrLen : addrLen+2]))
 
 	default:
-		return nil, errUnrecognizedAddrType
+		return errUnrecognizedAddrType
 	}
 
-	// Read the port
-	port := []byte{0, 0}
-	if _, err := io.ReadFull(r, port); err != nil {
-		return nil, err
-	}
-	d.Port = int(binary.BigEndian.Uint16(port))
-
-	return d, nil
+	return nil
 }
 
 // sendReply sends a SOCKS5 reply message.
 func sendReply(w io.Writer, resp uint8, addr *AddrSpec) error {
-	// Format the address
-	var addrType uint8
-	var addrBody []byte
-	var addrPort uint16
-
 	if addr != nil && (addr.Port < 0 || addr.Port > 65535) {
 		return fmt.Errorf("invalid port: %d", addr.Port)
 	}
 
+	scratch := getHandshakeScratch()
+	defer putHandshakeScratch(scratch)
+
+	msg := scratch[:]
+	msg[0] = socks5Version
+	msg[1] = resp
+	msg[2] = 0 // Reserved
+
+	var msgLen int
+	var addrPort uint16
+
 	switch {
 	case addr == nil:
-		addrType = AddressIPv4
-		addrBody = []byte{0, 0, 0, 0}
+		msg[3] = AddressIPv4
+		msg[4], msg[5], msg[6], msg[7] = 0, 0, 0, 0
 		addrPort = 0
+		msgLen = 10
 
 	case addr.FQDN != "":
 		if len(addr.FQDN) > 255 {
 			return fmt.Errorf("domain name too long: %d bytes", len(addr.FQDN))
 		}
-		addrType = AddressDomainName
-		addrBody = append([]byte{byte(len(addr.FQDN))}, addr.FQDN...)
+		msg[3] = AddressDomainName
+		msg[4] = byte(len(addr.FQDN))
+		copy(msg[5:], addr.FQDN)
 		addrPort = uint16(addr.Port)
+		msgLen = 5 + len(addr.FQDN) + 2
 
 	case addr.IP.To4() != nil:
-		addrType = AddressIPv4
-		addrBody = []byte(addr.IP.To4())
+		msg[3] = AddressIPv4
+		copy(msg[4:8], addr.IP.To4())
 		addrPort = uint16(addr.Port)
+		msgLen = 10
 
 	case addr.IP.To16() != nil:
-		addrType = AddressIPv6
-		addrBody = []byte(addr.IP.To16())
+		msg[3] = AddressIPv6
+		copy(msg[4:20], addr.IP.To16())
 		addrPort = uint16(addr.Port)
+		msgLen = 22
 
 	default:
 		return fmt.Errorf("failed to format address: %v", addr)
 	}
 
-	// Format the message
-	msg := make([]byte, 6+len(addrBody))
-	msg[0] = socks5Version
-	msg[1] = resp
-	msg[2] = 0 // Reserved
-	msg[3] = addrType
-	copy(msg[4:], addrBody)
-	binary.BigEndian.PutUint16(msg[4+len(addrBody):], addrPort)
+	binary.BigEndian.PutUint16(msg[msgLen-2:msgLen], addrPort)
 
 	// Send the message
-	_, err := w.Write(msg)
+	_, err := w.Write(msg[:msgLen])
 	return err
 }
 
 type closeWriter interface {
 	CloseWrite() error
+}
+
+// proxyWithPrefix writes any pre-buffered prefix bytes to dst before copying
+// the remaining stream from src to dst, preserving zero-copy splice(2) when
+// both dst and src are *net.TCPConn.
+func proxyWithPrefix(dst io.Writer, src io.Reader, prefix []byte, errCh chan error) {
+	var err error
+	if len(prefix) > 0 {
+		_, err = dst.Write(prefix)
+	}
+	if err == nil && src != nil {
+		_, err = io.Copy(dst, src)
+	}
+	if tcpConn, ok := dst.(closeWriter); ok {
+		_ = tcpConn.CloseWrite()
+	}
+	errCh <- err
 }
 
 // proxy shuffles data from src to dst and sends any error down errCh.

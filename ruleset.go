@@ -51,26 +51,108 @@ func (p *PermitCommand) Allow(ctx context.Context, req *Request) (context.Contex
 	return ctx, false
 }
 
-var specialIPPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),      // RFC 1122 "this network"
-	netip.MustParsePrefix("100.64.0.0/10"),  // RFC 6598 Shared Address Space (CGNAT)
-	netip.MustParsePrefix("192.0.0.0/24"),   // RFC 6890 IETF Protocol Assignments
-	netip.MustParsePrefix("198.18.0.0/15"),  // RFC 2544 Benchmarking
-	netip.MustParsePrefix("240.0.0.0/4"),    // RFC 1112 Reserved / Broadcast
-	netip.MustParsePrefix("100::/64"),       // RFC 6666 Discard-Only
-	netip.MustParsePrefix("64:ff9b::/96"),   // RFC 6052 NAT64 Well-Known Prefix
-	netip.MustParsePrefix("64:ff9b:1::/48"), // RFC 8215 Local-Use NAT64
-	netip.MustParsePrefix("::/96"),          // RFC 4291 deprecated IPv4-compatible IPv6
-	netip.MustParsePrefix("fec0::/10"),      // RFC 3879 deprecated site-local
-	netip.MustParsePrefix("2001:2::/48"),    // RFC 5180 Benchmarking
-	netip.MustParsePrefix("2001:db8::/32"),  // RFC 3849 Documentation
+var (
+	prefixIPv4Compat     = netip.MustParsePrefix("::/96")           // RFC 4291 deprecated IPv4-compatible IPv6 (includes :: and ::1)
+	prefixSIIT           = netip.MustParsePrefix("::ffff:0:0:0/96") // RFC 2765 SIIT IPv4-translated
+	prefixNAT64WellKnown = netip.MustParsePrefix("64:ff9b::/96")    // RFC 6052 NAT64 Well-Known Prefix
+	prefixNAT64Local     = netip.MustParsePrefix("64:ff9b:1::/48")  // RFC 8215 Local-Use NAT64
+	prefixDiscardOnly    = netip.MustParsePrefix("100::/64")        // RFC 6666 Discard-Only
+	prefixBenchmark6     = netip.MustParsePrefix("2001:2::/48")     // RFC 5180 Benchmarking
+	prefixORCHID         = netip.MustParsePrefix("2001:10::/28")    // RFC 4843 Deprecated ORCHID
+	prefixORCHIDv2       = netip.MustParsePrefix("2001:20::/28")    // RFC 7343 ORCHIDv2
+	prefixDoc6           = netip.MustParsePrefix("2001:db8::/32")   // RFC 3849 Documentation
+	prefixDoc6New        = netip.MustParsePrefix("3fff::/20")       // RFC 9637 Documentation
+	teredoPrefix         = netip.MustParsePrefix("2001::/32")       // RFC 4380 Teredo (embeds two IPv4s)
+)
+
+// isPrivateOrSpecialIPv4 checks IPv4 private, loopback, link-local, multicast,
+// CGNAT, documentation, benchmarking, and reserved ranges directly on the 4 octets.
+func isPrivateOrSpecialIPv4(b [4]byte) bool {
+	switch b[0] {
+	case 0: // 0.0.0.0/8 (RFC 1122 "this network" / unspecified)
+		return true
+	case 10: // 10.0.0.0/8 (RFC 1918)
+		return true
+	case 100: // 100.64.0.0/10 (RFC 6598 CGNAT)
+		return b[1]&0xc0 == 64
+	case 127: // 127.0.0.0/8 (RFC 1122 loopback)
+		return true
+	case 169: // 169.254.0.0/16 (RFC 3927 link-local / cloud metadata)
+		return b[1] == 254
+	case 172: // 172.16.0.0/12 (RFC 1918)
+		return b[1]&0xf0 == 16
+	case 192:
+		if b[1] == 168 { // 192.168.0.0/16 (RFC 1918)
+			return true
+		}
+		if b[1] == 0 && (b[2] == 0 || b[2] == 2) { // 192.0.0.0/24 (RFC 6890), 192.0.2.0/24 (TEST-NET-1)
+			return true
+		}
+		if b[1] == 88 && b[2] == 99 { // 192.88.99.0/24 (RFC 7526 deprecated 6to4 relay anycast)
+			return true
+		}
+		return false
+	case 198:
+		if b[1]&0xfe == 18 { // 198.18.0.0/15 (RFC 2544 benchmarking)
+			return true
+		}
+		if b[1] == 51 && b[2] == 100 { // 198.51.100.0/24 (RFC 5737 TEST-NET-2)
+			return true
+		}
+		return false
+	case 203: // 203.0.113.0/24 (RFC 5737 TEST-NET-3)
+		return b[1] == 0 && b[2] == 113
+	default:
+		// 224.0.0.0/4 multicast + 240.0.0.0/4 reserved / 255.255.255.255 broadcast
+		return b[0] >= 224
+	}
 }
 
-// sixToFourPrefix is the RFC 3056 6to4 prefix, which embeds an IPv4 address.
-var sixToFourPrefix = netip.MustParsePrefix("2002::/16")
+func isPrivateOrSpecialAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return isPrivateOrSpecialIPv4(addr.As4())
+	}
 
-// teredoPrefix is the RFC 4380 Teredo prefix, which embeds two IPv4 addresses.
-var teredoPrefix = netip.MustParsePrefix("2001::/32")
+	b := addr.As16()
+	if b[0] >= 0xfc {
+		// fc00::/7 (ULA private), fe80::/10 (link-local), fec0::/10 (deprecated site-local), ff00::/8 (multicast)
+		return b[0] == 0xff || b[0]&0xfe == 0xfc || (b[0] == 0xfe && b[1]&0x80 != 0)
+	}
+
+	switch uint16(b[0])<<8 | uint16(b[1]) {
+	case 0x0000:
+		return prefixIPv4Compat.Contains(addr) || prefixSIIT.Contains(addr)
+	case 0x0064:
+		return prefixNAT64WellKnown.Contains(addr) || prefixNAT64Local.Contains(addr)
+	case 0x0100:
+		return prefixDiscardOnly.Contains(addr)
+	case 0x2001:
+		// A Teredo address embeds the Teredo server IPv4 and the client's
+		// (bit-inverted) mapped IPv4; reject it if either is private or special.
+		if teredoPrefix.Contains(addr) {
+			return isPrivateOrSpecialIPv4([4]byte{b[4], b[5], b[6], b[7]}) ||
+				isPrivateOrSpecialIPv4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+		}
+		return prefixBenchmark6.Contains(addr) ||
+			prefixORCHID.Contains(addr) ||
+			prefixORCHIDv2.Contains(addr) ||
+			prefixDoc6.Contains(addr)
+	case 0x2002:
+		// RFC 3056 6to4 embeds an IPv4 address in bytes 2..5.
+		return isPrivateOrSpecialIPv4([4]byte{b[2], b[3], b[4], b[5]})
+	case 0x3fff:
+		return prefixDoc6New.Contains(addr)
+	case 0x5f00:
+		// RFC 9602 SRv6 SIDs (5f00::/16)
+		return true
+	default:
+		return false
+	}
+}
 
 // IsPrivateOrSpecialIP reports whether ip is a loopback, private, link-local,
 // multicast, unspecified, CGNAT, NAT64, or other non-publicly-routable address.
@@ -82,34 +164,7 @@ func IsPrivateOrSpecialIP(ip net.IP) bool {
 	if !ok {
 		return true
 	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() {
-		return true
-	}
-	for _, prefix := range specialIPPrefixes {
-		if prefix.Contains(addr) {
-			return true
-		}
-	}
-	// A 6to4 address routes to its embedded IPv4 address; apply the same checks to it.
-	if sixToFourPrefix.Contains(addr) {
-		b := addr.As16()
-		return IsPrivateOrSpecialIP(net.IPv4(b[2], b[3], b[4], b[5]))
-	}
-	// A Teredo address embeds the Teredo server IPv4 and the client's
-	// (bit-inverted) mapped IPv4; reject it if either is private or special.
-	if teredoPrefix.Contains(addr) {
-		b := addr.As16()
-		return IsPrivateOrSpecialIP(net.IPv4(b[4], b[5], b[6], b[7])) ||
-			IsPrivateOrSpecialIP(net.IPv4(^b[12], ^b[13], ^b[14], ^b[15]))
-	}
-	return false
+	return isPrivateOrSpecialAddr(addr)
 }
 
 // DenyPrivateIPs wraps next (or PermitAll if next is nil) and rejects requests
